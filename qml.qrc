@@ -1,0 +1,14 @@
+<RCC>
+    <qresource prefix="/">
+        <file>main.qml</file>
+        <file>GameStartPage.qml</file>
+        <file>VersionClientPage.qml</file>
+        <file>PatchManagementPage.qml</file>
+        <file>PathReplacementPage.qml</file>
+        <file>DummyConfigPage.qml</file>
+        <file>CustomMessageDialog.qml</file>
+        <file>config/combined_versions.json</file>
+        <file>StatusIndicator.qml</file>
+        <file alias="scripts/Control-BlueGameCenter.ps1">tools/Control-BlueGameCenter.ps1</file>
+    </qresource>
+</RCC>
