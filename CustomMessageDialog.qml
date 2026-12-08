@@ -56,12 +56,12 @@ Popup {
     property string cancelText: qsTr("取消")
 
     // 外观配置
-    property color titleBarColor: "#5D6A7D"
-    property color contentColor: "#F5F8FC"
-    property color buttonColor: "#28B9F6"
-    property color messageColor: "#919EAF"
+    property color titleBarColor: "#109499"
+    property color contentColor: "#FFFFFF"
+    property color buttonColor: "#109499"
+    property color messageColor: "#47606D"
 
-    property int titleBarHeight: 30
+    property int titleBarHeight: 42
     property int buttonWidth: 136
     property int buttonHeight: 44
 
@@ -90,7 +90,7 @@ Popup {
 
     background: Rectangle {
         color: root.contentColor
-        radius: 4
+        radius: 10
 
         border.color: "#D6DFEA"
         border.width: 1
@@ -209,7 +209,7 @@ Popup {
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.verticalCenter: parent.verticalCenter
 
-                spacing: root.buttonCount === 2 ? 162 : 0
+                spacing: root.buttonCount === 2 ? 20 : 0
 
                 // 确定按钮
                 Button {
@@ -239,9 +239,9 @@ Popup {
                         radius: 6
 
                         color: confirmButton.down
-                               ? "#159DD8"
+                               ? "#087E84"
                                : confirmButton.hovered
-                                 ? "#40C7FF"
+                                 ? "#0CA5AB"
                                  : root.buttonColor
                     }
                 }
@@ -276,9 +276,9 @@ Popup {
                         radius: 6
 
                         color: cancelButton.down
-                               ? "#159DD8"
+                               ? "#087E84"
                                : cancelButton.hovered
-                                 ? "#40C7FF"
+                                 ? "#0CA5AB"
                                  : root.buttonColor
                     }
                 }

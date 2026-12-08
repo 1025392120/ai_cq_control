@@ -71,6 +71,9 @@ bool makePlan(const QString &appDir, const QDir &base, const VersionInfo &versio
     QSet<QString> excluded;
     for (const QString &name : addedDirs)
         excluded.insert(name.toCaseFolded());
+    // Retain the source archive in the shared directory without copying gigabytes to every version.
+    for (const QString &name : base.entryList({QStringLiteral("*.rar")}, QDir::Files))
+        excluded.insert(name.toCaseFolded());
     if (!collect(base, excluded, plan, error))
         return false;
     for (auto it = originals.cbegin(); it != originals.cend(); ++it) {

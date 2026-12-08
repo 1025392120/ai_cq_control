@@ -6,7 +6,7 @@ Item {
     ScrollView {
         id: pageScroll
         anchors.fill: parent
-        anchors.margins: 12
+        anchors.margins: 20
         clip: true
         contentWidth: availableWidth
         ColumnLayout {
@@ -14,13 +14,13 @@ Item {
             // 整页可滚动，较小窗口也能看到检测信息、按钮和结果。
             spacing: 10
 
-            Label {
+            AppLabel {
                 text: qsTr("路径替换功能")
-                font.pixelSize: 24
+                font.pixelSize: 22
                 font.bold: true
             }
 
-            TextField {
+            AppField {
                 objectName: "currentServerPath"
                 Layout.fillWidth: true
                 readOnly: true
@@ -29,14 +29,14 @@ Item {
                 placeholderText: qsTr("请选择版本")
             }
 
-            Label { text: qsTr("配置文件中识别到的服务端路径") }
+            AppLabel { text: qsTr("配置文件中识别到的服务端路径") }
 
             ScrollView {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 110
                 clip: true
                 contentWidth: availableWidth
-                TextArea {
+                AppTextArea {
                     objectName: "detectedPaths"
                     readOnly: true
                     selectByMouse: true
@@ -49,13 +49,13 @@ Item {
 
             RowLayout {
                 Layout.fillWidth: true
-                Label {
+                AppLabel {
                     objectName: "pathStatusIcon"
                     text: gameController.pathStatus === 1 ? "●" : gameController.pathStatus === 0 ? "○" : "⚠"
                     color: gameController.pathStatus === 3 ? "#DC291C" : "#17A34A"
                     font.pixelSize: 22
                 }
-                Label {
+                AppLabel {
                     objectName: "pathStatusMessage"
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
@@ -63,7 +63,7 @@ Item {
                 }
             }
 
-            Label {
+            AppLabel {
                 objectName: "pathReplacementScope"
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
@@ -72,8 +72,9 @@ Item {
                       .arg(gameController.pathReplacementFiles.join("  ·  "))
             }
 
-            Button {
+            AppButton {
                 objectName: "replacePaths"
+                primary: true
                 text: qsTr("路径替换")
                 enabled: !gameController.busy
                 onClicked: gameController.replacePaths()
@@ -85,7 +86,7 @@ Item {
                 clip: true
                 contentWidth: availableWidth
 
-                TextArea {
+                AppTextArea {
                     objectName: "pathReport"
                     readOnly: true
                     selectByMouse: true
@@ -94,8 +95,8 @@ Item {
                     text: gameController.pathReport
                     placeholderText: qsTr("选择版本并点击路径替换，查看每处修改前后的内容和结果。")
                     background: Rectangle {
-                        color: "#F7F8FA"
-                        border.color: "#E4E7ED"
+                        color: "#F7FAFB"
+                        border.color: "#DFE9ED"
                         radius: 6
                     }
                 }

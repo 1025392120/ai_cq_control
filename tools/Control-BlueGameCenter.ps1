@@ -4,6 +4,7 @@ param(
     [Parameter(Position=0)][string]$GameCenterPath,
     [Parameter(Position=1)][string]$Action,
     [int]$TimeoutSeconds = 300,
+    [int]$ControllerTimeoutSeconds = 15,
     [string]$ResultFile,
     [string]$ServerExePath,
     [string]$ServerLogDirectory,
@@ -57,6 +58,8 @@ try {
         throw 'Usage: Control-BlueGameCenter.ps1 "X:\full path\controller.exe" 1|0'
     }
     if ($TimeoutSeconds -lt 5 -or $TimeoutSeconds -gt 3600) { throw 'TimeoutSeconds must be between 5 and 3600.' }
+    if ($ControllerTimeoutSeconds -lt 1 -or $ControllerTimeoutSeconds -gt 3600) { throw 'Invalid ControllerTimeoutSeconds.' }
+    $ControllerTimeoutSeconds=[math]::Min($ControllerTimeoutSeconds,$TimeoutSeconds)
     if ($ResultFile -and [IO.Path]::GetExtension([IO.Path]::GetFullPath($ResultFile)) -ine '.json') { throw 'ResultFile must have a .json extension.' }
     if ($GameCenterPath -notmatch '^[A-Za-z]:[\\/]') { throw 'An absolute drive-qualified EXE path is required.' }
     if (-not (Test-Path -LiteralPath $GameCenterPath -PathType Leaf)) { throw "EXE not found: $GameCenterPath" }
@@ -226,6 +229,18 @@ public static class BlueWindowApi {
     if (-not $startName -or -not $stopName -or $startName -eq $stopName) { throw 'Start/stop captions must be distinct and nonempty.' }
     $matching = @(Find-ExactProcess $target)
     if ($matching.Count -gt 1) { throw 'Multiple processes use the supplied EXE path; close extra instances first.' }
+    if ($matching.Count -eq 1 -and -not $InspectOnly) {
+        $threads = @($matching[0].Threads)
+        $suspended = @($threads | Where-Object {
+            $_.ThreadState -eq [Diagnostics.ThreadState]::Wait -and
+            $_.WaitReason -eq [Diagnostics.ThreadWaitReason]::Suspended
+        })
+        if ($threads.Count -gt 0 -and $suspended.Count -eq $threads.Count) {
+            $result.controllerPid=$matching[0].Id
+            $result.verification='controller_suspended'
+            throw "GameCenter is suspended (PID $($matching[0].Id)); close the suspended instance and retry."
+        }
+    }
     $controllerConfig = Join-Path ([IO.Path]::GetDirectoryName($target)) 'Config.ini'
     $reloadConfiguration = $false
     if ($matching.Count -eq 1 -and $Action -eq '1' -and -not $InspectOnly -and
@@ -284,6 +299,7 @@ public static class BlueWindowApi {
     $desired = if ($Action -eq '1') { 'running' } else { 'stopped' }
     $question = if ($Action -eq '1') { '\u662f\u5426\u786e\u8ba4\u542f\u52a8\u6e38\u620f\u670d\u52a1\u5668' } else { '\u662f\u5426\u786e\u8ba4\u505c\u6b62\u6e38\u620f\u670d\u52a1\u5668' }
     $readyPid=0; $stableClock=$null; $lastReason='Waiting for the controller UI.'
+    $controlsSeen=$false
     [Console]::Error.WriteLine("Controller PID=$($controller.Id); requested state=$desired; EXE=$target")
     while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         $controller.Refresh()
@@ -314,6 +330,11 @@ public static class BlueWindowApi {
             }
         }
         if ($buttons.Count -gt 1) { throw 'Multiple start/stop controls found; this controller version needs a narrower control selector.' }
+        if ($buttons.Count -eq 1) { $controlsSeen=$true }
+        if (-not $controlsSeen -and $clock.Elapsed.TotalSeconds -ge $ControllerTimeoutSeconds) {
+            $result.verification='controller_unavailable'
+            throw "GameCenter did not expose its start/stop controls within $ControllerTimeoutSeconds seconds (PID $($controller.Id)). Check suspended processes, controller dialogs and permissions."
+        }
         if ($buttons.Count -eq 1 -and $buttons[0].Enabled) {
             $button = $buttons[0]
             $state = if ($button.Caption -eq $stopName) { 'running' } else { 'stopped' }

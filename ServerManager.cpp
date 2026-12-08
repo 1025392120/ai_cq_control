@@ -71,6 +71,12 @@ void ServerManager::run(const QString &exe, bool starting,
                 return;
             }
             QString reason = result.value(QStringLiteral("message")).toString();
+            if (result.value(QStringLiteral("verification")).toString() == QStringLiteral("controller_suspended"))
+                reason = QStringLiteral("服务端控制台进程已被挂起（PID %1），无法启动 M2。请关闭该异常 GameCenter 进程后重试。")
+                    .arg(result.value(QStringLiteral("controllerPid")).toInt());
+            else if (result.value(QStringLiteral("verification")).toString() == QStringLiteral("controller_unavailable"))
+                reason = QStringLiteral("服务端控制台未在 15 秒内显示启动按钮（PID %1）。请检查控制台弹窗、挂起进程和运行权限。")
+                    .arg(result.value(QStringLiteral("controllerPid")).toInt());
             if (process.timedOut)
                 reason = QStringLiteral("等待服务端操作结果超时。");
             else if (!process.error.isEmpty())

@@ -24,7 +24,7 @@ Row {
                     width: Math.max(2, spinner.width * 0.17)
                     height: width
                     radius: width / 2
-                    color: "#343B43"
+                    color: "#109499"
                     opacity: 0.18 + index * 0.082
                     x: spinner.width / 2 + Math.cos(index * Math.PI / 5) * spinner.width * 0.38 - width / 2
                     y: spinner.height / 2 + Math.sin(index * Math.PI / 5) * spinner.height * 0.38 - height / 2
@@ -44,7 +44,7 @@ Row {
             height: width
             radius: width / 2
             visible: root.status === 2 || root.status === 3
-            color: root.status === 2 ? "#15DB35" : "#DC291C"
+            color: root.status === 2 ? "#1C9B79" : "#CE5267"
             Text {
                 anchors.centerIn: parent
                 text: root.status === 2 ? "✓" : "!"
@@ -58,7 +58,8 @@ Row {
         anchors.verticalCenter: parent.verticalCenter
         width: Math.max(0, root.width - iconArea.width - root.spacing)
         text: root.statusMessage
-        color: "#222222"
+        color: root.status === 3 ? "#BA455A" : root.status === 2 ? "#198568" : "#718995"
+        font.family: "Microsoft YaHei UI"
         font.pixelSize: 13
         elide: Text.ElideRight
         verticalAlignment: Text.AlignVCenter

@@ -1,5 +1,10 @@
 <RCC>
     <qresource prefix="/">
+        <file>AppButton.qml</file>
+        <file>AppField.qml</file>
+        <file>AppLabel.qml</file>
+        <file>AppTextArea.qml</file>
+        <file>AppComboBox.qml</file>
         <file>main.qml</file>
         <file>GameStartPage.qml</file>
         <file>VersionClientPage.qml</file>

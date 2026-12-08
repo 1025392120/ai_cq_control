@@ -30,22 +30,22 @@ ApplicationWindow {
 
     property int currentPage: 0
 
-    readonly property color mainBackgroundColor: "#F0F3F8"
-    readonly property color mainBorderColor: "#B4B9BD"
+    readonly property color mainBackgroundColor: "#F2F7F9"
+    readonly property color mainBorderColor: "#D5E4E9"
 
     readonly property real mainBorderWidth: 1
-    readonly property real mainRadius: 6
+    readonly property real mainRadius: 12
 
     readonly property bool isMaximized:
         root.visibility === Window.Maximized
 
     // 标题栏高度：窗口总高度 5%
     readonly property real titleBarHeight:
-        root.height * 0.07
+        46
 
     // 导航栏高度：窗口总高度 10%
     readonly property real navigationHeight:
-        root.height * 0.09
+        60
 
     // 窗口尺寸缩放比例
     readonly property real widthScale:
@@ -73,10 +73,10 @@ ApplicationWindow {
 
     // 字体尺寸
     readonly property int titleFontSize:
-        Math.max(10, Math.round(titleBarHeight * 0.48))
+        17
 
     readonly property int tabFontSize:
-        Math.max(11, Math.round(tabHeight * 0.40))
+        13
 
     // ==========================================
     // 窗口操作
@@ -144,12 +144,12 @@ ApplicationWindow {
 
                     GradientStop {
                         position: 0.0
-                        color: "#1AC5E9"
+                        color: "#12ACBC"
                     }
 
                     GradientStop {
                         position: 1.0
-                        color: "#19DEA0"
+                        color: "#12B89C"
                     }
                 }
 
@@ -170,12 +170,12 @@ ApplicationWindow {
 
                         GradientStop {
                             position: 0.0
-                            color: "#1AC5E9"
+                            color: "#12ACBC"
                         }
 
                         GradientStop {
                             position: 1.0
-                            color: "#19DEA0"
+                            color: "#12B89C"
                         }
                     }
                 }
@@ -404,6 +404,7 @@ ApplicationWindow {
 
                     Repeater {
                         model: [qsTr("启动游戏"), qsTr("客户端补丁"), qsTr("路径替换功能"), qsTr("假人配置"), qsTr("版本启动")]
+//                      model: [qsTr("启动游戏"), qsTr("路径替换功能")]
 
                         TabButton {
                             id: tab
@@ -416,14 +417,14 @@ ApplicationWindow {
                             contentItem: Text {
                                 text: tab.text
                                 font: tab.font
-                                color: tab.checked ? "#FFFFFF" : "#202020"
+                                color: tab.checked ? "#FFFFFF" : "#52707B"
                                 horizontalAlignment: Text.AlignHCenter
                                 verticalAlignment: Text.AlignVCenter
                             }
 
                             background: Rectangle {
-                                radius: height * 0.15
-                                color: tab.checked ? "#18CDB8" : "transparent"
+                                radius: 9
+                                color: tab.checked ? "#13A59F" : tab.hovered ? "#E2F0F1" : "transparent"
                                 gradient: tab.checked ? selectedGradient : null
                             }
                         }
@@ -431,6 +432,11 @@ ApplicationWindow {
 
                     onCurrentIndexChanged: {
                         root.currentPage = currentIndex
+                        // if(currentIndex === 0){
+                        // root.currentPage = currentIndex
+                        // }else{
+                        // root.currentPage = 2
+                        // }
                     }
                 }
 
@@ -442,12 +448,12 @@ ApplicationWindow {
 
                     GradientStop {
                         position: 0.0
-                        color: "#18CDB8"
+                        color: "#13A59F"
                     }
 
                     GradientStop {
                         position: 1.0
-                        color: "#16B5EF"
+                        color: "#109BB6"
                     }
                 }
             }
@@ -459,30 +465,44 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.leftMargin: 20
                 Layout.rightMargin: 20
-                Layout.topMargin: 8
-                Layout.bottomMargin: 2
+                Layout.topMargin: 12
+                Layout.bottomMargin: 8
                 spacing: 10
 
-                Label {
+                AppLabel {
                     text: qsTr("当前选择版本")
                     font.bold: true
                 }
 
-                ComboBox {
+                AppComboBox {
                     id: versionBox
                     objectName: "versionBox"
-                    Layout.preferredWidth: 200
-                    Layout.preferredHeight: 30
+                    Layout.preferredWidth: 224
+                    Layout.preferredHeight: 36
                     model: gameController.versions
                     textRole: "name"
                     currentIndex: gameController.versionIndex
                     enabled: !gameController.busy
 
                     delegate: ItemDelegate {
-                        width: versionBox.width
+                        width: versionBox.width - 10
+                        height: 36
                         text: modelData.name
                         enabled: modelData.selectable
                         highlighted: versionBox.highlightedIndex === index
+                        font.family: "Microsoft YaHei UI"
+                        font.pixelSize: 13
+                        contentItem: Text {
+                            text: modelData.name
+                            font: parent.font
+                            color: parent.enabled ? "#355865" : "#A1B3BA"
+                            verticalAlignment: Text.AlignVCenter
+                            elide: Text.ElideRight
+                        }
+                        background: Rectangle {
+                            radius: 6
+                            color: parent.highlighted || parent.hovered ? "#E3F5F1" : "transparent"
+                        }
                         ToolTip.visible: hovered && !!modelData.details
                         ToolTip.text: modelData.details || ""
                     }
@@ -492,17 +512,45 @@ ApplicationWindow {
                     }
                 }
 
-                Button {
+                AppButton {
                     objectName: "refreshVersions"
                     text: qsTr("刷新版本")
-                    Layout.preferredHeight: 30
+                    Layout.preferredHeight: 36
                     enabled: !gameController.busy
                     onClicked: gameController.reloadVersions()
                 }
 
-                Label {
+                AppLabel {
+                    id: extractionMessageLabel
+                    // 鼠标悬停状态
+                    property bool mouseHovered: false
                     Layout.fillWidth: true
-                    visible: gameController.versionMessage.length > 0
+                    visible: gameController.extractionMessage.length > 0
+                    text: gameController.extractionStatus === 2 ? "✓  " + gameController.extractionMessage
+                        : gameController.extractionStatus === 1 ? "⟳  " + gameController.extractionMessage
+                        : "✕  " + gameController.extractionMessage
+                    color: gameController.extractionStatus === 2 ? "#16803C"
+                        : gameController.extractionStatus === 1 ? "#8A6500" : "#DC291C"
+                    elide: Text.ElideRight
+                    ToolTip.visible: extractionMessageLabel.mouseHovered
+                    ToolTip.text: gameController.extractionMessage
+                    MouseArea {
+                        id: extractionMouseArea
+                        anchors.fill: extractionMessageLabel
+                        hoverEnabled: true
+                        acceptedButtons: Qt.NoButton
+                        onEntered: {
+                            extractionMessageLabel.mouseHovered = true
+                        }
+                        onExited: {
+                            extractionMessageLabel.mouseHovered = false
+                        }
+                    }
+                }
+
+                AppLabel {
+                    Layout.fillWidth: true
+                    visible: gameController.versionMessage.length > 0 && gameController.extractionMessage.length === 0
                     text: qsTr("版本配置读取失败")
                     color: "#DC291C"
                     MouseArea {
@@ -513,7 +561,7 @@ ApplicationWindow {
                     }
                 }
 
-                Item { Layout.fillWidth: true; visible: gameController.versionMessage.length === 0 }
+                Item { Layout.fillWidth: true; visible: gameController.versionMessage.length === 0 && gameController.extractionMessage.length === 0 }
             }
 
             Item {
@@ -523,11 +571,19 @@ ApplicationWindow {
                 Layout.fillHeight: true
 
                 clip: true
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    color: "#FFFFFF"
+                    radius: 12
+                    border.color: "#E1EBEF"
+                }
 
                 StackLayout {
                     id: pageStack
 
                     anchors.fill: parent
+                    anchors.margins: 12
 
                     currentIndex: root.currentPage
 

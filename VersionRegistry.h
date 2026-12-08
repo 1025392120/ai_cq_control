@@ -15,6 +15,8 @@ struct VersionInfo {
     QString clientExe;
     QStringList legacyServerRoots;
     QStringList issues;
+    QStringList archives;
+    bool awaitingExtraction = false;
     bool enabled = true;
 };
 
@@ -25,6 +27,9 @@ public:
     QString clientDir() const;
     QString configPath() const;
     bool reload(QString *error);
+    bool extractVersion(const QString &id, QString *error);
+    bool clientNeedsPreparation() const;
+    bool prepareClient(QString *error) const;
     QVariantList choices() const;
     const VersionInfo *find(const QString &id) const;
 

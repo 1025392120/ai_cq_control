@@ -23,6 +23,8 @@ class GameController : public QObject {
     Q_PROPERTY(QString clientExe READ clientExe NOTIFY selectionChanged)
     Q_PROPERTY(QString clientDir READ clientDir CONSTANT)
     Q_PROPERTY(QString versionMessage READ versionMessage NOTIFY versionsChanged)
+    Q_PROPERTY(int extractionStatus READ extractionStatus NOTIFY extractionChanged)
+    Q_PROPERTY(QString extractionMessage READ extractionMessage NOTIFY extractionChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(bool fileOperation READ fileOperation NOTIFY busyChanged)
     Q_PROPERTY(bool patchRunning READ patchRunning NOTIFY busyChanged)
@@ -63,6 +65,8 @@ public:
     QString clientExe() const;
     QString clientDir() const;
     QString versionMessage() const { return m_versionMessage; }
+    int extractionStatus() const { return m_extractionStatus; }
+    QString extractionMessage() const { return m_extractionMessage; }
     bool busy() const { return m_busy; }
     bool fileOperation() const { return m_fileOperation; }
     bool patchRunning() const { return m_patchRunning; }
@@ -107,6 +111,7 @@ public:
 
 signals:
     void versionsChanged();
+    void extractionChanged();
     void selectionChanged();
     void busyChanged();
     void launchChanged();
@@ -145,9 +150,13 @@ private:
     QFutureWatcher<PathReplacementResult> m_pathWatcher;
     QFutureWatcher<PathReplacementResult> m_serverPreparationWatcher;
     QFutureWatcher<OperationResult> m_versionClientWatcher;
+    QFutureWatcher<OperationResult> m_extractionWatcher;
+    QString m_extractingId;
     QVariantList m_choices;
     QString m_selected;
     QString m_versionMessage;
+    int m_extractionStatus = 0;
+    QString m_extractionMessage;
     PatchStatus m_patchState;
     QString m_patchAction;
     QString m_patchResult;

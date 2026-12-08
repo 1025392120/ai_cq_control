@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<RCC>
+    <qresource prefix="/">
+        <file alias="main.qml">main.qml</file>
+        <file alias="GameStartPage.qml">GameStartPage.qml</file>
+        <file alias="VersionClientPage.qml">VersionClientPage.qml</file>
+        <file alias="PatchManagementPage.qml">PatchManagementPage.qml</file>
+        <file alias="PathReplacementPage.qml">PathReplacementPage.qml</file>
+        <file alias="DummyConfigPage.qml">DummyConfigPage.qml</file>
+        <file alias="CustomMessageDialog.qml">CustomMessageDialog.qml</file>
+        <file alias="config/combined_versions.json">config/combined_versions.json</file>
+        <file alias="StatusIndicator.qml">StatusIndicator.qml</file>
+        <file alias="scripts/Control-BlueGameCenter.ps1">tools/Control-BlueGameCenter.ps1</file>
+    </qresource>
+</RCC>

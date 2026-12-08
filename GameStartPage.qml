@@ -15,10 +15,12 @@ Item {
         Layout.fillWidth: true
         spacing: 16
 
-        Button {
+        AppButton {
             id: launchButton
-            Layout.preferredWidth: 132
-            Layout.preferredHeight: 28
+            primary: objectName === "startServer" || objectName === "startClient"
+            destructive: objectName === "stopServer" || objectName === "stopClient"
+            Layout.preferredWidth: 148
+            Layout.preferredHeight: 34
             enabled: !gameController.busy
             onClicked: launchRow.requested()
         }
@@ -26,7 +28,7 @@ Item {
         StatusIndicator {
             id: indicator
             Layout.fillWidth: true
-            Layout.preferredHeight: 28
+            Layout.preferredHeight: 34
         }
     }
 
@@ -41,9 +43,9 @@ Item {
             width: scroll.availableWidth
             spacing: 9
 
-            Label {
+            AppLabel {
                 text: qsTr("启动游戏")
-                font.pixelSize: 24
+                font.pixelSize: 22
                 font.bold: true
             }
 
@@ -51,7 +53,7 @@ Item {
                 Layout.fillWidth: true
                 columns: 2
                 columnSpacing: 10
-                rowSpacing: 4
+                rowSpacing: 8
 
                 Repeater {
                     model: [
@@ -65,14 +67,14 @@ Item {
                         Layout.fillWidth: true
                         spacing: 10
 
-                        Label {
+                        AppLabel {
                             Layout.preferredWidth: 106
                             text: modelData.label
                             font.bold: true
                         }
-                        TextField {
+                        AppField {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 26
+                            Layout.preferredHeight: 32
                             topPadding: 2
                             bottomPadding: 2
                             selectByMouse: true
@@ -126,7 +128,7 @@ Item {
                 onRequested: gameController.stopClient()
             }
 
-            Label {
+            AppLabel {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 text: qsTr("首次启动会生成所选版本的独立客户端，后续复用并保留设置。启动时先启动远程登录器，关闭时先关闭客户端。")

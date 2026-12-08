@@ -57,6 +57,28 @@ GameController::GameController(QObject *parent)
     QSettings settings(QSettings::IniFormat, QSettings::UserScope,
                        QStringLiteral("AutoPy"), QStringLiteral("GameCenterControl"));
     m_selected = settings.value(QStringLiteral("combinedVersion")).toString();
+    connect(&m_extractionWatcher, &QFutureWatcher<OperationResult>::finished, this, [this]() {
+        const OperationResult result = m_extractionWatcher.result();
+        setBusy(false);
+        m_extractionStatus = result.success ? 2 : 3;
+        m_extractionMessage = result.success ? QStringLiteral("客户端准备成功：原始客户端已解压并验证")
+                                             : QStringLiteral("客户端准备失败：") + result.message;
+        emit extractionChanged();
+        reloadVersions();
+        if (!result.success) {
+            m_versionMessage = result.message;
+            emit versionsChanged();
+        } else {
+            for (int i = 1; i < m_choices.size(); ++i) {
+                if (m_choices.at(i).toMap().value(QStringLiteral("id")).toString() == m_extractingId) {
+                    selectVersion(i);
+                    break;
+                }
+            }
+        }
+        OperationLogger(m_appDir, QStringLiteral("version")).write(QStringLiteral("自动解压"), result.message);
+        emit operationFinished(result.success, QStringLiteral("自动解压版本"), result.message);
+    });
     if (!QFileInfo::exists(m_registry.configPath())) {
         QByteArray defaults;
         QString error;
@@ -71,6 +93,7 @@ GameController::GameController(QObject *parent)
 
 GameController::~GameController()
 {
+    m_extractionWatcher.waitForFinished();
     m_patchWatcher.waitForFinished();
     m_pathWatcher.waitForFinished();
     m_serverPreparationWatcher.waitForFinished();
@@ -199,6 +222,25 @@ void GameController::selectVersion(int index)
     if (!item.value(QStringLiteral("selectable")).toBool())
         return;
     const QString id = item.value(QStringLiteral("id")).toString();
+    const VersionInfo *candidate = m_registry.find(id);
+    if (candidate && (candidate->awaitingExtraction || m_registry.clientNeedsPreparation())) {
+        m_extractingId = id;
+        m_versionMessage = m_registry.clientNeedsPreparation()
+            ? QStringLiteral("正在准备原始客户端和 %1，首次解压可能需要较长时间，请稍候……").arg(candidate->name)
+            : QStringLiteral("正在解压 %1，请稍候……").arg(candidate->name);
+        m_extractionStatus = 1;
+        m_extractionMessage = m_versionMessage;
+        emit extractionChanged();
+        setBusy(true, true);
+        emit versionsChanged();
+        VersionRegistry registry = m_registry;
+        m_extractionWatcher.setFuture(QtConcurrent::run([registry, id]() mutable {
+            QString error;
+            const bool success = registry.prepareClient(&error) && registry.extractVersion(id, &error);
+            return OperationResult{success, success ? QStringLiteral("原始客户端和所选版本已准备完成。") : error};
+        }));
+        return;
+    }
     if (m_selected == id || (!id.isEmpty() && !m_registry.find(id)))
         return;
     m_selected = id;

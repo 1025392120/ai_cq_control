@@ -184,6 +184,7 @@ void versionClients()
     put(client.filePath(QStringLiteral("Data/Public.txt")), "pristine shared source");
     put(client.filePath(QStringLiteral("Data/Prguse.wzl")), "public image archive");
     put(client.filePath(QStringLiteral("Map/0.map")), "public map");
+    put(client.filePath(QStringLiteral("客户端_原始.rar")), "retained source archive");
     QString error;
     if (!check(f.registry.reload(&error), QStringLiteral("load configured and discovered versions"), error))
         return;
@@ -219,6 +220,9 @@ void versionClients()
               get(versionB.filePath(QStringLiteral("Data/A.txt"))) == "original" &&
               !versionB.exists(QStringLiteral("new/b.txt")),
           QStringLiteral("B gets its own patch and clean fallback from the original"));
+    check(!versionB.exists(QStringLiteral("客户端_原始.rar")) &&
+              client.exists(QStringLiteral("客户端_原始.rar")),
+          QStringLiteral("retain original RAR without duplicating it in independent clients"));
     put(versionB.filePath(QStringLiteral("Data/Public.txt")), "B runtime settings");
     put(patchB.filePath(QStringLiteral("bluem2_client.dat")), "changed source module");
     VersionClientLauncher::start(f.root.absolutePath(), f.client, *second);
@@ -648,6 +652,235 @@ int main(int argc, char **argv)
     QGuiApplication app(argc, argv);
     const QStringList args = app.arguments();
     const QString mode = args.value(1);
+    if (mode == QStringLiteral("--reuse-base-client-child")) {
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                          QDir(app.applicationDirPath()).filePath("test-settings"));
+        GameController controller;
+        QSignalSpy completed(&controller, &GameController::operationFinished);
+        int selected = 0;
+        for (int i = 1; i < controller.versions().size(); ++i) {
+            if (!controller.versions().at(i).toMap().value("selectable").toBool()) continue;
+            controller.selectVersion(i);
+            check(!controller.busy(), QStringLiteral("switching prepared versions does not start extraction"));
+            ++selected;
+        }
+        check(selected >= 2 && completed.isEmpty(), QStringLiteral("multiple versions reuse persisted original client"));
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--base-client-once")) {
+        QTemporaryDir temp;
+        Fixture fixture(temp.path());
+        fixture.setup();
+        const QDir source(fixture.root.filePath("client-source"));
+        put(source.filePath("data/common.wzl"), "original assets");
+        put(source.filePath("Map/0.map"), "original map");
+        put(source.filePath("wav/sound.lst"), "sound list");
+        const QString archive = QDir(fixture.client).filePath(QStringLiteral("客户端_原始.rar"));
+        QProcess rar;
+        rar.setWorkingDirectory(source.absolutePath());
+        rar.start(QStringLiteral("C:/Program Files/WinRAR/Rar.exe"), {"a", "-r", archive, "*"});
+        check(rar.waitForFinished(30000) && rar.exitCode() == 0, QStringLiteral("create original client RAR"));
+        check(fixture.registry.clientNeedsPreparation(), QStringLiteral("archive-only original client needs preparation"));
+        const QString runner = fixture.root.filePath("AutoPyIntegration.exe");
+        put(runner, get(app.applicationFilePath()));
+        auto runChild = [&](const QString &mode) {
+            QProcess child;
+            child.start(runner, {mode, QStringLiteral("third")});
+            const bool finished = child.waitForFinished(45000);
+            check(finished && child.exitCode() == 0, mode, QString::fromLocal8Bit(child.readAllStandardError()));
+        };
+        runChild(QStringLiteral("--select-archive-child"));
+        const QString statePath = fixture.root.filePath("config/base_client.json");
+        const QByteArray state = get(statePath);
+        check(!fixture.registry.clientNeedsPreparation() &&
+              get(QDir(fixture.client).filePath("data/common.wzl")) == "original assets" &&
+              QJsonDocument::fromJson(state).object().value("state").toString() == "ready",
+              QStringLiteral("first selection extracts and atomically persists completion"));
+        const QDir other(QDir(fixture.registry.collectionDir()).filePath(QStringLiteral("复用合击单机")));
+        put(other.filePath(QStringLiteral("复用服务端/MirServer/GameCenter.exe")), "fixture");
+        put(other.filePath(QStringLiteral("复用合击补丁/复用合击.exe")), "fixture");
+        put(other.filePath(QStringLiteral("PSERVER/登录器远程配置服务器.exe")), "fixture");
+        put(archive, "corrupt archive must never be reopened after completion");
+        put(QDir(fixture.client).filePath("data/common.wzl"), "preserved edit");
+        runChild(QStringLiteral("--reuse-base-client-child"));
+        runChild(QStringLiteral("--reuse-base-client-child"));
+        check(get(statePath) == state && get(QDir(fixture.client).filePath("data/common.wzl")) == "preserved edit",
+              QStringLiteral("switching versions and restarts never re-extract or rewrite completion"));
+        QTemporaryDir failedTemp;
+        VersionRegistry failed(failedTemp.path());
+        put(QDir(failed.clientDir()).filePath("broken.rar"), "invalid archive");
+        QString error;
+        check(!failed.prepareClient(&error) && failed.clientNeedsPreparation(),
+              QStringLiteral("failed extraction never records completion"), error);
+        if (!args.value(2).isEmpty()) {
+            VersionRegistry actual(args.value(2));
+            check(actual.prepareClient(&error) && !actual.clientNeedsPreparation(),
+                  QStringLiteral("prepare actual original client"), error);
+            check(actual.prepareClient(&error) && !actual.clientNeedsPreparation(),
+                  QStringLiteral("actual original client preparation is idempotent"), error);
+        }
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--server-controller-errors")) {
+        QTemporaryDir temp;
+        const QDir root(temp.path());
+        const QString executable = root.filePath(QStringLiteral("AutoPyProcessFixture.exe"));
+        const QString script = root.filePath(QStringLiteral("Control-BlueGameCenter.ps1"));
+        put(executable, get(app.applicationFilePath()));
+        put(script, get(QStringLiteral(":/scripts/Control-BlueGameCenter.ps1")));
+        put(root.filePath(QStringLiteral("Config.ini")), QTextCodec::codecForName("GB18030")->fromUnicode(
+            QStringLiteral("[GameConf]\r\nGameDirectory=%1\\\r\n").arg(QDir::toNativeSeparators(root.absolutePath()))));
+        auto inspectFailure = [&](const QString &verification) {
+            QElapsedTimer clock;
+            clock.start();
+            QProcess scriptProcess;
+            const QString powershell = QDir(qEnvironmentVariable("SystemRoot")).filePath(
+                QStringLiteral("System32/WindowsPowerShell/v1.0/powershell.exe"));
+            scriptProcess.start(powershell, {"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", script, "-GameCenterPath", executable, "-Action", "1", "-SkipServerVerification",
+                "-TimeoutSeconds", "30", "-ControllerTimeoutSeconds", "2"});
+            const bool finished = scriptProcess.waitForFinished(12000);
+            const QByteArray output = scriptProcess.readAllStandardOutput();
+            const QJsonObject result = QJsonDocument::fromJson(output).object();
+            check(finished && scriptProcess.exitCode() != 0 &&
+                  result.value("verification").toString() == verification && clock.elapsed() < 10000,
+                  verification + QStringLiteral(" returns a bounded structured failure"),
+                  QString::fromLocal8Bit(output + scriptProcess.readAllStandardError()));
+        };
+        QProcess noWindow;
+        noWindow.start(executable, QStringList{});
+        if (check(noWindow.waitForStarted(), QStringLiteral("start controller fixture without a window"))) {
+            QTest::qWait(500);
+            inspectFailure(QStringLiteral("controller_unavailable"));
+        }
+        noWindow.kill();
+        noWindow.waitForFinished();
+#ifdef Q_OS_WIN
+        STARTUPINFOW startup = {};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process = {};
+        const QString native = QDir::toNativeSeparators(executable);
+        const bool created = CreateProcessW(reinterpret_cast<LPCWSTR>(native.utf16()), nullptr,
+            nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+        if (check(created, QStringLiteral("create suspended controller fixture"))) {
+            inspectFailure(QStringLiteral("controller_suspended"));
+            TerminateProcess(process.hProcess, 0);
+            WaitForSingleObject(process.hProcess, 5000);
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+        }
+        Fixture fixture(temp.path());
+        fixture.setup();
+        put(QDir(fixture.server).filePath("GameCenter.exe"), get(app.applicationFilePath()));
+        put(QDir(fixture.server).filePath("Mir200/M2Server.exe"), "fixture");
+        for (const QString &relative : PathReplacement::targetFiles())
+            put(QDir(fixture.server).filePath(relative), "[GameConf]\r\nGameDirectory=D:\\MirServer\\\r\nPath=D:\\MirServer\\Data\\\r\n");
+        const QString nativeController = QDir::toNativeSeparators(QDir(fixture.server).filePath("GameCenter.exe"));
+        process = {};
+        if (check(CreateProcessW(reinterpret_cast<LPCWSTR>(nativeController.utf16()), nullptr,
+                    nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process),
+                  QStringLiteral("create selected-version suspended fixture"))) {
+            const QString runner = root.filePath("AutoPyIntegration.exe");
+            put(runner, get(app.applicationFilePath()));
+            QProcess child;
+            child.start(runner, {QStringLiteral("--server-unavailable-child"), QStringLiteral("third")});
+            const bool finished = child.waitForFinished(15000);
+            check(finished && child.exitCode() == 0,
+                  QStringLiteral("suspended controller failure restores selected-version UI"),
+                  QString::fromLocal8Bit(child.readAllStandardError()));
+            TerminateProcess(process.hProcess, 0);
+            WaitForSingleObject(process.hProcess, 5000);
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+        }
+#endif
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--select-archive-child")) {
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                          QDir(app.applicationDirPath()).filePath("test-settings"));
+        QString selectedName;
+        {
+            GameController controller;
+            QSignalSpy completed(&controller, &GameController::operationFinished);
+            for (int i = 1; i < controller.versions().size(); ++i) {
+                if (controller.versions().at(i).toMap().value("id").toString() == args.value(2)) {
+                    controller.selectVersion(i);
+                    break;
+                }
+            }
+            check(controller.busy(), QStringLiteral("selection starts background extraction"));
+            if (completed.isEmpty()) completed.wait(30000);
+            check(!completed.isEmpty() && completed.last().first().toBool() && !controller.busy(),
+                  QStringLiteral("selection finishes extraction and restores UI"), controller.versionMessage());
+            selectedName = controller.selectedVersion();
+            check(!selectedName.isEmpty(), QStringLiteral("extracted version becomes selected"));
+        }
+        GameController restored;
+        check(restored.selectedVersion() == selectedName && !selectedName.isEmpty(),
+              QStringLiteral("selected version persists across controller restart"));
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--registry-archives")) {
+        QTemporaryDir temp;
+        VersionRegistry registry(temp.path());
+        const QDir collection(registry.collectionDir());
+        const QStringList names = {QStringLiteral("璀璨"), QStringLiteral("情怀"),
+            QStringLiteral("神龙"), QStringLiteral("魔尊"), QStringLiteral("龍腾")};
+        for (const QString &name : names)
+            put(collection.filePath(name + QStringLiteral("合击单机/版本.rar")), "fixture");
+        QString error;
+        check(registry.reload(&error) && registry.choices().size() == 6,
+              QStringLiteral("discover all five archive-only packages without a config"), error);
+        const QByteArray persisted = get(registry.configPath());
+        VersionRegistry restarted(temp.path());
+        check(restarted.reload(&error) && restarted.choices() == registry.choices() &&
+              get(registry.configPath()) == persisted,
+              QStringLiteral("restart retains IDs, paths and avoids duplicate writes"), error);
+        for (const QVariant &row : registry.choices().mid(1)) {
+            const auto item = row.toMap();
+            check(item.value("name").toString().contains(QStringLiteral("待解压")) &&
+                  item.value("selectable").toBool(), QStringLiteral("archive version is visible and selectable"));
+        }
+        put(collection.filePath(QStringLiteral("新增合击单机/版本.rar")), "fixture");
+        check(restarted.reload(&error) && restarted.choices().size() == 7,
+              QStringLiteral("refresh discovers and persists later packages"), error);
+        const QString id = restarted.choices().last().toMap().value("id").toString();
+        check(!restarted.extractVersion(id, &error), QStringLiteral("corrupt archive reports extraction failure"));
+        const QDir source(QDir(temp.path()).filePath(QStringLiteral("压缩源")));
+        put(source.filePath(QStringLiteral("新增服务端/MirServer/GameCenter.exe")), "fixture");
+        put(source.filePath(QStringLiteral("PSERVER/登录器远程配置服务器.exe")), "fixture");
+        put(source.filePath(QStringLiteral("新增合击补丁/实际登录器.exe")), "fixture");
+        const QString archive = collection.filePath(QStringLiteral("新增合击单机/完整.rar"));
+        QFile::remove(collection.filePath(QStringLiteral("新增合击单机/版本.rar")));
+        QProcess rar;
+        rar.setWorkingDirectory(source.absolutePath());
+        rar.start(QStringLiteral("C:/Program Files/WinRAR/Rar.exe"), {"a", "-r", archive, "*"});
+        check(rar.waitForFinished(30000) && rar.exitCode() == 0, QStringLiteral("create real RAR fixture"));
+        const QString runner = QDir(temp.path()).filePath("AutoPyIntegration.exe");
+        put(runner, get(app.applicationFilePath()));
+        QProcess child;
+        child.start(runner, {QStringLiteral("--select-archive-child"), id});
+        check(child.waitForFinished(45000) && child.exitCode() == 0,
+              QStringLiteral("controller selects, extracts and restores version after restart"),
+              QString::fromLocal8Bit(child.readAllStandardError()));
+        check(restarted.reload(&error) && restarted.extractVersion(id, &error),
+              QStringLiteral("extract RAR and refresh generated paths"), error);
+        const auto *version = restarted.find(id);
+        check(version && version->issues.isEmpty() && version->clientExe == QStringLiteral("实际登录器.exe"),
+              QStringLiteral("detect actual launcher after extraction"));
+        check(restarted.extractVersion(id, &error), QStringLiteral("already extracted package is reused"), error);
+        VersionRegistry finalReload(temp.path());
+        check(finalReload.reload(&error) && finalReload.find(id) && finalReload.find(id)->issues.isEmpty(),
+              QStringLiteral("extracted paths persist after restart"), error);
+        if (!args.value(2).isEmpty()) {
+            VersionRegistry actual(args.value(2));
+            check(actual.reload(&error) && actual.choices().size() == 6,
+                  QStringLiteral("actual executable directory discovers all five versions"), error);
+            for (const QVariant &row : actual.choices()) qInfo().noquote() << row.toMap().value("name").toString();
+        }
+        return failures ? 1 : 0;
+    }
     if (QFileInfo(app.applicationFilePath()).fileName() == QStringLiteral("AutoPyProcessFixture.exe")) {
 #ifdef Q_OS_WIN
         // 测试进程不保留控制台窗口，避免控制台关闭信号干扰隔离测试。
@@ -774,7 +1007,15 @@ int main(int argc, char **argv)
             controller.selectVersion(i);
     }
     check(!controller.selectedVersion().isEmpty(), QStringLiteral("select real version ") + id);
-    if (mode == QStringLiteral("--server-preflight-child")) {
+    if (mode == QStringLiteral("--server-unavailable-child")) {
+        QElapsedTimer clock;
+        clock.start();
+        waitAction(controller, QStringLiteral("startGameCenter"), false);
+        check(!controller.busy() && controller.startStatus() == 3 && clock.elapsed() < 10000,
+              QStringLiteral("suspended controller fails promptly and releases busy state"));
+        controller.selectVersion(0);
+        check(controller.selectedVersion().isEmpty(), QStringLiteral("version selection works after failure"));
+    } else if (mode == QStringLiteral("--server-preflight-child")) {
         QElapsedTimer clock;
         clock.start();
         waitAction(controller, QStringLiteral("startGameCenter"), false);

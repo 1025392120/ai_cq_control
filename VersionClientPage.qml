@@ -12,13 +12,13 @@ ScrollView {
         width: page.availableWidth
         spacing: 12
 
-        Label {
+        AppLabel {
             text: qsTr("版本启动")
-            font.pixelSize: 24
+            font.pixelSize: 22
             font.bold: true
         }
 
-        Label {
+        AppLabel {
             Layout.fillWidth: true
             font.pixelSize: 14
             wrapMode: Text.WordWrap
@@ -31,24 +31,24 @@ ScrollView {
             rowSpacing: 8
             Layout.fillWidth: true
 
-            Label { text: qsTr("原始客户端") }
-            TextField {
+            AppLabel { text: qsTr("原始客户端") }
+            AppField {
                 Layout.fillWidth: true
                 text: gameController.clientDir
                 readOnly: true
                 selectByMouse: true
             }
 
-            Label { text: qsTr("所选版本补丁") }
-            TextField {
+            AppLabel { text: qsTr("所选版本补丁") }
+            AppField {
                 Layout.fillWidth: true
                 text: gameController.patchDir
                 placeholderText: qsTr("请选择版本")
                 readOnly: true
                 selectByMouse: true
             }
-            Label { text: qsTr("版本客户端") }
-            TextField {
+            AppLabel { text: qsTr("版本客户端") }
+            AppField {
                 Layout.fillWidth: true
                 text: gameController.versionClientDir
                 placeholderText: qsTr("请选择版本")
@@ -61,8 +61,9 @@ ScrollView {
             Layout.fillWidth: true
             spacing: 16
 
-            Button {
+            AppButton {
                 objectName: "startVersionClient"
+                primary: true
                 text: qsTr("启动所选版本")
                 enabled: !gameController.busy && gameController.versionIndex > 0
                 onClicked: gameController.startVersionClient()
@@ -70,7 +71,7 @@ ScrollView {
 
             StatusIndicator {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 28
+                Layout.preferredHeight: 34
                 status: gameController.versionClientStatus
                 statusMessage: gameController.versionClientMessage
             }

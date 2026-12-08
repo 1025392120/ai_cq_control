@@ -196,10 +196,15 @@ compiler_rcc_clean:
 	-$(DEL_FILE) debug\qrc_qml.cpp
 debug\qrc_qml.cpp: qml.qrc \
 		..\..\qt5152\5.15.2\msvc2019_64\bin\rcc.exe \
+		AppButton.qml \
+		AppField.qml \
+		AppComboBox.qml \
 		CustomMessageDialog.qml \
 		StatusIndicator.qml \
 		PathReplacementPage.qml \
+		AppLabel.qml \
 		DummyConfigPage.qml \
+		AppTextArea.qml \
 		VersionClientPage.qml \
 		PatchManagementPage.qml \
 		main.qml \
@@ -1293,6 +1298,7 @@ debug\VersionRegistry.obj: VersionRegistry.cpp VersionRegistry.h \
 		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QCryptographicHash \
 		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\qcryptographichash.h \
 		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QFileInfo \
+		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QFile \
 		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QJsonArray \
 		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\qjsonarray.h \
 		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\qjsonvalue.h \
@@ -1308,7 +1314,15 @@ debug\VersionRegistry.obj: VersionRegistry.cpp VersionRegistry.h \
 		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QJsonObject \
 		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\qjsonobject.h \
 		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QRegularExpression \
-		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QSet
+		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QSet \
+		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QProcess \
+		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\qprocess.h \
+		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QDirIterator \
+		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\qdiriterator.h \
+		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QLockFile \
+		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\qlockfile.h \
+		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\QStandardPaths \
+		..\..\qt5152\5.15.2\msvc2019_64\include\QtCore\qstandardpaths.h
 
 debug\gamecontroller.obj: gamecontroller.cpp gamecontroller.h \
 		ClientLauncher.h \
