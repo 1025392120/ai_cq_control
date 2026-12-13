@@ -31,6 +31,16 @@ Item {
 
             AppLabel { text: qsTr("配置文件中识别到的服务端路径") }
 
+            StatusIndicator {
+                objectName: "automaticPathStatus"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 34
+                visible: gameController.pathResultStatus !== 0
+                status: gameController.pathResultStatus
+                statusMessage: gameController.pathResultMessage.split("\n")[0]
+                statusDetails: gameController.pathResultMessage
+            }
+
             ScrollView {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 110
@@ -41,26 +51,19 @@ Item {
                     readOnly: true
                     selectByMouse: true
                     wrapMode: TextEdit.Wrap
-                    textFormat: TextEdit.PlainText
-                    text: gameController.detectedPaths
-                    placeholderText: qsTr("选择版本后自动检查四个配置文件")
+                    textFormat: TextEdit.RichText
+                    text: gameController.detectedPathsHtml
+                    placeholderText: qsTr("选择版本后按版本清单检查配置文件")
                 }
             }
 
-            RowLayout {
+            StatusIndicator {
+                objectName: "pathStatusMessage"
                 Layout.fillWidth: true
-                AppLabel {
-                    objectName: "pathStatusIcon"
-                    text: gameController.pathStatus === 1 ? "●" : gameController.pathStatus === 0 ? "○" : "⚠"
-                    color: gameController.pathStatus === 3 ? "#DC291C" : "#17A34A"
-                    font.pixelSize: 22
-                }
-                AppLabel {
-                    objectName: "pathStatusMessage"
-                    Layout.fillWidth: true
-                    wrapMode: Text.Wrap
-                    text: gameController.pathStatusMessage
-                }
+                Layout.preferredHeight: Math.max(28, implicitHeight)
+                wrapMessage: true
+                status: gameController.pathStatus === 1 ? 2 : gameController.pathStatus === 3 ? 3 : 0
+                statusMessage: gameController.pathStatusMessage
             }
 
             AppLabel {
@@ -80,6 +83,18 @@ Item {
                 onClicked: gameController.replacePaths()
             }
 
+            Repeater {
+                model: gameController.pathResults
+                StatusIndicator {
+                    objectName: "pathFileResult" + index
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.max(28, implicitHeight)
+                    wrapMessage: true
+                    status: modelData.status
+                    statusMessage: modelData.file + "：" + modelData.message
+                }
+            }
+
             ScrollView {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 160
@@ -91,9 +106,9 @@ Item {
                     readOnly: true
                     selectByMouse: true
                     wrapMode: TextEdit.Wrap
-                    textFormat: TextEdit.PlainText
-                    text: gameController.pathReport
-                    placeholderText: qsTr("选择版本并点击路径替换，查看每处修改前后的内容和结果。")
+                    textFormat: TextEdit.RichText
+                    text: gameController.pathReportHtml
+                    placeholderText: qsTr("选择版本后自动检查并按需配置路径，在此查看修改前后的内容和结果，也可手动执行路径替换。")
                     background: Rectangle {
                         color: "#F7FAFB"
                         border.color: "#DFE9ED"

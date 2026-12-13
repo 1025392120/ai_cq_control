@@ -104,8 +104,10 @@ OperationResult ProcessLauncher::launchResult(const Result &result, const QStrin
 }
 
 QString ProcessLauncher::runningClient(const QString &clientDir, const QStringList &knownExecutables,
-                                       QString *error)
+                                       QString *error, qint64 *processId)
 {
+    if (processId)
+        *processId = 0;
 #ifdef Q_OS_WIN
     const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
@@ -132,6 +134,8 @@ QString ProcessLauncher::runningClient(const QString &clientDir, const QStringLi
             const QString path = QDir::fromNativeSeparators(QString::fromWCharArray(buffer, int(length)));
             if (path.startsWith(prefix, Qt::CaseInsensitive)) {
                 found = path;
+                if (processId)
+                    *processId = entry.th32ProcessID;
                 break;
             }
         } else if (knownExecutables.contains(QString::fromWCharArray(entry.szExeFile), Qt::CaseInsensitive)) {

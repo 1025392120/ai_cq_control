@@ -6,9 +6,10 @@ import QtQuick.Window 2.15
 ApplicationWindow {
     id: root
 
-    width: 1026
-    height: 621
-
+    // width: 1026
+    // height: 621
+    width: (Screen.width) * 0.55 // 占据屏幕90%宽度
+    height: (Screen.height) * 0.55 // 占据屏幕90%高度
     minimumWidth: 650
     minimumHeight: 400
 
@@ -29,6 +30,38 @@ ApplicationWindow {
     // ==========================================
 
     property int currentPage: 0
+    readonly property var visibleNavigationItems: {
+        var pages = gameController.navigationPages
+        var visible = gameController.visibleNavigationPages
+        return pages.filter(function(page) { return visible.indexOf(page.id) >= 0 })
+    }
+    readonly property int navigationIndex: {
+        for (var i = 0; i < visibleNavigationItems.length; ++i) {
+            if (visibleNavigationItems[i].pageIndex === currentPage)
+                return i
+        }
+        return -1
+    }
+
+    function ensureVisiblePage() {
+        for (var i = 0; i < visibleNavigationItems.length; ++i) {
+            if (visibleNavigationItems[i].pageIndex === currentPage)
+                return
+        }
+        currentPage = visibleNavigationItems.length ? visibleNavigationItems[0].pageIndex : -1
+    }
+
+    function activateNavigation(index) {
+        if (index >= 0 && index < visibleNavigationItems.length) {
+            currentPage = visibleNavigationItems[index].pageIndex
+            var button = navigationBar.itemAt(index)
+            if (button)
+                button.forceActiveFocus()
+        }
+    }
+
+    onVisibleNavigationItemsChanged: ensureVisiblePage()
+    Component.onCompleted: ensureVisiblePage()
 
     readonly property color mainBackgroundColor: "#F2F7F9"
     readonly property color mainBorderColor: "#D5E4E9"
@@ -40,12 +73,12 @@ ApplicationWindow {
         root.visibility === Window.Maximized
 
     // 标题栏高度：窗口总高度 5%
-    readonly property real titleBarHeight:
-        46
+    readonly property real titleBarHeight:root.height*0.05
+        // 46
 
     // 导航栏高度：窗口总高度 10%
-    readonly property real navigationHeight:
-        60
+    readonly property real navigationHeight:root.height*0.08
+        // 60
 
     // 窗口尺寸缩放比例
     readonly property real widthScale:
@@ -228,11 +261,44 @@ ApplicationWindow {
 
                     spacing: 0
 
+                    Button {
+                        id: settingsButton
+                        objectName: "settingsButton"
+                        width: root.windowButtonWidth
+                        height: titleBar.height
+                        Accessible.name: qsTr("设置")
+                        hoverEnabled: true
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("设置")
+                        onClicked: settingsPopup.open()
+
+                        contentItem: Item {
+                            Image {
+                                anchors.centerIn: parent
+                                width: Math.max(16, Math.min(24, titleBar.height * 0.55))
+                                height: width
+                                source: "qrc:/icons/settings.svg"
+                                sourceSize.width: width
+                                sourceSize.height: height
+                            }
+                        }
+
+                        background: Rectangle {
+                            color: settingsButton.hovered ? "#33000000" : "transparent"
+                        }
+                    }
+
+                    Item {
+                        width: 8
+                        height: titleBar.height
+                    }
+
                     // ------------------------------
                     // 最小化按钮
                     // ------------------------------
                     Button {
                         id: minimizeButton
+                        objectName: "minimizeButton"
 
                         width: root.windowButtonWidth
                         height: titleBar.height
@@ -358,6 +424,7 @@ ApplicationWindow {
                 id: navigationContainer
 
                 Layout.fillWidth: true
+                visible: root.visibleNavigationItems.length > 0
 
                 // 导航栏高度为窗口高度的 10%
                 Layout.preferredHeight:root.navigationHeight
@@ -381,62 +448,60 @@ ApplicationWindow {
                 // ==================================
                 // 导航标签
                 // ==================================
-                TabBar {
-                    id: navigationBar
+                Flickable {
+                    id: navigationScroller
+                    anchors.fill: parent
+                    clip: true
+                    contentWidth: navigationBar.x + navigationBar.width + root.width * 0.026
+                    contentHeight: height
+                    boundsBehavior: Flickable.StopAtBounds
+                    flickableDirection: Flickable.HorizontalFlick
 
-                    anchors.left: parent.left
-
-                    anchors.leftMargin:
-                        root.width * 0.026
-
-                    anchors.verticalCenter:
-                        parent.verticalCenter
-
-                    width: root.tabWidth * count + root.tabSpacing * Math.max(0, count - 1)
-
-                    height: root.tabHeight
-
-                    spacing: root.tabSpacing
-
-                    currentIndex: root.currentPage
-
-                    background: Item {}
-
-                    Repeater {
-                        model: [qsTr("启动游戏"), qsTr("客户端补丁"), qsTr("路径替换功能"), qsTr("假人配置"), qsTr("版本启动")]
-//                      model: [qsTr("启动游戏"), qsTr("路径替换功能")]
-
-                        TabButton {
-                            id: tab
-                            objectName: "navigationTab" + index
-                            width: root.tabWidth
-                            height: root.tabHeight
-                            text: modelData
-                            font.pixelSize: root.tabFontSize
-
-                            contentItem: Text {
-                                text: tab.text
-                                font: tab.font
-                                color: tab.checked ? "#FFFFFF" : "#52707B"
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
-                            }
-
-                            background: Rectangle {
-                                radius: 9
-                                color: tab.checked ? "#13A59F" : tab.hovered ? "#E2F0F1" : "transparent"
-                                gradient: tab.checked ? selectedGradient : null
-                            }
-                        }
+                    ScrollBar.horizontal: ScrollBar {
+                        policy: ScrollBar.AsNeeded
                     }
 
-                    onCurrentIndexChanged: {
-                        root.currentPage = currentIndex
-                        // if(currentIndex === 0){
-                        // root.currentPage = currentIndex
-                        // }else{
-                        // root.currentPage = 2
-                        // }
+                    TabBar {
+                        id: navigationBar
+                        objectName: "navigationBar"
+                        x: root.width * 0.026
+                        y: (navigationScroller.height - height) / 2
+                        width: root.tabWidth * count + root.tabSpacing * Math.max(0, count - 1)
+                        height: root.tabHeight
+                        spacing: root.tabSpacing
+                        currentIndex: root.navigationIndex
+                        background: Item {}
+
+                        Repeater {
+                            model: root.visibleNavigationItems
+
+                            TabButton {
+                                id: tab
+                                objectName: "navigationTab" + modelData.pageIndex
+                                readonly property int pageIndex: modelData.pageIndex
+                                width: root.tabWidth
+                                height: root.tabHeight
+                                text: modelData.name
+                                font.pixelSize: root.tabFontSize
+                                onClicked: root.currentPage = pageIndex
+                                Keys.onLeftPressed: root.activateNavigation(index - 1)
+                                Keys.onRightPressed: root.activateNavigation(index + 1)
+
+                                contentItem: Text {
+                                    text: tab.text
+                                    font: tab.font
+                                    color: tab.checked ? "#FFFFFF" : "#52707B"
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+
+                                background: Rectangle {
+                                    radius: 9
+                                    color: tab.checked ? "#13A59F" : tab.hovered ? "#E2F0F1" : "transparent"
+                                    gradient: tab.checked ? selectedGradient : null
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -484,6 +549,15 @@ ApplicationWindow {
                     currentIndex: gameController.versionIndex
                     enabled: !gameController.busy
 
+                    background: Rectangle {
+                        radius: 8
+                        color: gameController.versionSelectionStatus === 2 ? "#E8F7EF"
+                            : versionBox.enabled ? "#FFFFFF" : "#EDF3F4"
+                        border.width: versionBox.visualFocus || versionBox.popup.visible ? 2 : 1
+                        border.color: gameController.versionSelectionStatus === 2 ? "#17A34A"
+                            : versionBox.visualFocus || versionBox.popup.visible ? "#13A4AA" : "#D4E4E8"
+                    }
+
                     delegate: ItemDelegate {
                         width: versionBox.width - 10
                         height: 36
@@ -520,37 +594,22 @@ ApplicationWindow {
                     onClicked: gameController.reloadVersions()
                 }
 
-                AppLabel {
-                    id: extractionMessageLabel
-                    // 鼠标悬停状态
-                    property bool mouseHovered: false
+                StatusIndicator {
+                    objectName: "versionSelectionIndicator"
                     Layout.fillWidth: true
-                    visible: gameController.extractionMessage.length > 0
-                    text: gameController.extractionStatus === 2 ? "✓  " + gameController.extractionMessage
-                        : gameController.extractionStatus === 1 ? "⟳  " + gameController.extractionMessage
-                        : "✕  " + gameController.extractionMessage
-                    color: gameController.extractionStatus === 2 ? "#16803C"
-                        : gameController.extractionStatus === 1 ? "#8A6500" : "#DC291C"
-                    elide: Text.ElideRight
-                    ToolTip.visible: extractionMessageLabel.mouseHovered
-                    ToolTip.text: gameController.extractionMessage
-                    MouseArea {
-                        id: extractionMouseArea
-                        anchors.fill: extractionMessageLabel
-                        hoverEnabled: true
-                        acceptedButtons: Qt.NoButton
-                        onEntered: {
-                            extractionMessageLabel.mouseHovered = true
-                        }
-                        onExited: {
-                            extractionMessageLabel.mouseHovered = false
-                        }
-                    }
+                    Layout.preferredHeight: 36
+                    visible: gameController.versionSelectionStatus !== 0
+                    status: gameController.versionSelectionStatus
+                    statusMessage: status === 1 ? qsTr("正在处理版本…")
+                        : status === 2 ? qsTr("路径替换成功")
+                        : gameController.pathResults.length > 0 ? qsTr("存在路径替换失败") : qsTr("选择版本失败")
+                    statusDetails: gameController.pathResults.length > 0
+                        ? qsTr("详细结果请查看“路径替换功能”。") : gameController.versionSelectionMessage
                 }
 
                 AppLabel {
                     Layout.fillWidth: true
-                    visible: gameController.versionMessage.length > 0 && gameController.extractionMessage.length === 0
+                    visible: gameController.versionMessage.length > 0 && gameController.versionSelectionStatus === 0
                     text: qsTr("版本配置读取失败")
                     color: "#DC291C"
                     MouseArea {
@@ -561,7 +620,19 @@ ApplicationWindow {
                     }
                 }
 
-                Item { Layout.fillWidth: true; visible: gameController.versionMessage.length === 0 && gameController.extractionMessage.length === 0 }
+                Item { Layout.fillWidth: true; visible: gameController.versionMessage.length === 0 && gameController.versionSelectionStatus === 0 }
+            }
+
+            AppLabel {
+                objectName: "pathConfigurationNotice"
+                Layout.fillWidth: true
+                Layout.leftMargin: 20
+                Layout.rightMargin: 20
+                Layout.bottomMargin: 6
+                visible: gameController.pathConfigurationMessage.length > 0
+                text: gameController.pathConfigurationMessage.split("\n")[0]
+                color: "#BA455A"
+                elide: Text.ElideRight
             }
 
             Item {
@@ -590,18 +661,30 @@ ApplicationWindow {
                     // 启动游戏页面
                     GameStartPage {
                         id: gameStartPage
+                        objectName: "gameStartPage"
                     }
 
-                    PatchManagementPage {}
+                    ServerIdInstallPage { objectName: "serverIdInstallPage" }
 
-                    PathReplacementPage {}
+                    PatchManagementPage { objectName: "patchManagementPage" }
+
+                    PathReplacementPage { objectName: "pathReplacementPage" }
 
                     // 假人配置页面
                     DummyConfigPage {
                         id: dummyConfigPage
+                        objectName: "dummyConfigPage"
                     }
+                }
 
-                    VersionClientPage {}
+                AppLabel {
+                    objectName: "emptyNavigationMessage"
+                    anchors.centerIn: parent
+                    width: Math.max(0, parent.width - 40)
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    visible: root.visibleNavigationItems.length === 0
+                    text: qsTr("尚未选择显示的功能，请点击右上角齿轮，在设置中勾选导航功能。")
                 }
 
                 // 页面切换动画
@@ -636,11 +719,6 @@ ApplicationWindow {
             versionBox.currentIndex = gameController.versionIndex
         }
 
-        function onOperationFinished(success, title, message) {
-            if (!success)
-                resultDialog.showMessage(title, message, 1)
-        }
-
         function onVersionClientStarted(message) {
             resultDialog.showMessage(qsTr("版本启动成功"), message, 1)
         }
@@ -650,6 +728,12 @@ ApplicationWindow {
         id: resultDialog
         objectName: "resultDialog"
         parent: Overlay.overlay
+    }
+
+    SettingsPopup {
+        id: settingsPopup
+        parent: Overlay.overlay
+        controller: gameController
     }
 
     onClosing: {

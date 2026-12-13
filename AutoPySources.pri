@@ -1,7 +1,10 @@
 INCLUDEPATH += $$PWD
-win32: LIBS += -lshell32
+win32: LIBS += -lshell32 -lole32 -loleaut32 -luuid
 
 SOURCES += \
+    $$PWD/GameCenterConfigurator.cpp \
+    $$PWD/GameControllerConfiguration.cpp \
+    $$PWD/GameControllerServerId.cpp \
     $$PWD/ClientLauncher.cpp \
     $$PWD/FileOperations.cpp \
     $$PWD/OperationLogger.cpp \
@@ -16,6 +19,7 @@ SOURCES += \
     $$PWD/gamecontroller.cpp
 
 HEADERS += \
+    $$PWD/GameCenterConfigurator.h \
     $$PWD/ClientLauncher.h \
     $$PWD/FileOperations.h \
     $$PWD/OperationLogger.h \

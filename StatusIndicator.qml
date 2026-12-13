@@ -5,6 +5,8 @@ Row {
     id: root
     property int status: 0 // 0等待 1处理中 2成功 3失败
     property string statusMessage: ""
+    property string statusDetails: statusMessage
+    property bool wrapMessage: false
     property real iconSize: Math.max(16, Math.min(22, height * 0.7))
     spacing: 9
 
@@ -55,19 +57,23 @@ Row {
         }
     }
     Text {
+        objectName: "statusText"
         anchors.verticalCenter: parent.verticalCenter
         width: Math.max(0, root.width - iconArea.width - root.spacing)
-        text: root.statusMessage
+        // 不换行的状态只显示一行，完整错误中的换行符不能撑出提示区域。
+        text: root.wrapMessage ? root.statusMessage : root.statusMessage.replace(/[\r\n]+/g, " ")
+        textFormat: Text.PlainText
         color: root.status === 3 ? "#BA455A" : root.status === 2 ? "#198568" : "#718995"
         font.family: "Microsoft YaHei UI"
         font.pixelSize: 13
-        elide: Text.ElideRight
+        elide: root.wrapMessage ? Text.ElideNone : Text.ElideRight
+        wrapMode: root.wrapMessage ? Text.Wrap : Text.NoWrap
         verticalAlignment: Text.AlignVCenter
         MouseArea {
             anchors.fill: parent
             hoverEnabled: true
             ToolTip.visible: containsMouse && root.status >= 2
-            ToolTip.text: root.statusMessage
+            ToolTip.text: root.statusDetails
         }
     }
 }

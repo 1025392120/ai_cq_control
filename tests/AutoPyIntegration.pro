@@ -5,3 +5,4 @@ win32-msvc*: QMAKE_CXXFLAGS += /utf-8
 
 include(../AutoPySources.pri)
 SOURCES += AutoPyIntegration.cpp
+DISTFILES += ServerIdCommandFixture.cs

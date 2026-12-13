@@ -88,12 +88,45 @@ Item {
                 }
             }
 
-            LaunchRow {
-                buttonName: "startServer"
-                buttonText: qsTr("启动服务端")
-                status: gameController.startStatus
-                statusMessage: gameController.startStatusMessage
-                onRequested: gameController.startGameCenter()
+            RowLayout {
+                objectName: "serverLaunchRow"
+                Layout.fillWidth: true
+                spacing: 16
+
+                AppButton {
+                    objectName: "startServer"
+                    primary: true
+                    text: qsTr("启动服务端")
+                    Layout.preferredWidth: 148
+                    Layout.preferredHeight: 34
+                    Layout.alignment: Qt.AlignTop
+                    enabled: !gameController.busy
+                    onClicked: gameController.startGameCenter()
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+
+                    StatusIndicator {
+                        objectName: "serverStartStatus"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 34
+                        status: gameController.startStatus
+                        statusMessage: gameController.startStatusMessage
+                    }
+
+                    StatusIndicator {
+                        objectName: "automaticConfigurationStatus"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 28
+                        visible: status !== 0
+                        status: gameController.gameCenterConfiguration.status
+                        statusMessage: status === 1 ? qsTr("正在执行自动配置…")
+                            : status === 2 ? qsTr("自动配置成功") : qsTr("自动配置失败")
+                        statusDetails: gameController.gameCenterConfiguration.statusMessage
+                    }
+                }
             }
 
             LaunchRow {
@@ -102,14 +135,6 @@ Item {
                 status: gameController.stopStatus
                 statusMessage: gameController.stopStatusMessage
                 onRequested: gameController.stopGameCenter()
-            }
-
-            LaunchRow {
-                buttonName: "startRemote"
-                buttonText: qsTr("启动远程登录器")
-                status: gameController.pServerStatus
-                statusMessage: gameController.pServerStatusMessage
-                onRequested: gameController.startPServer()
             }
 
             LaunchRow {

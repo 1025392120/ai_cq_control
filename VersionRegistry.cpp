@@ -106,6 +106,7 @@ void inspectPackage(VersionInfo *version)
         {QStringLiteral("*.rar")}, QDir::Files, QDir::Name);
     version->awaitingExtraction = !version->archives.isEmpty() &&
         (!QFileInfo(version->serverExe).isFile() || !QFileInfo(version->remoteLauncher).isFile() ||
+         version->patchDir.isEmpty() || version->clientExe.isEmpty() ||
          !QFileInfo(QDir(version->patchDir).filePath(version->clientExe)).isFile());
     if (version->awaitingExtraction) {
         version->issues.clear();
@@ -121,7 +122,7 @@ QJsonObject versionConfig(const VersionInfo &version, const QString &collection)
         {"packageDir", QDir(collection).relativeFilePath(version.package)},
         {"serverDir", package.relativeFilePath(version.serverDir)},
         {"serverExe", QDir(version.serverDir).relativeFilePath(version.serverExe)},
-        {"patchDir", package.relativeFilePath(version.patchDir)},
+        {"patchDir", version.patchDir.isEmpty() ? QString() : package.relativeFilePath(version.patchDir)},
         {"remoteLauncher", package.relativeFilePath(version.remoteLauncher)},
         {"clientExe", version.clientExe}, {"enabled", version.enabled}, {"autoDetected", true}};
 }
@@ -129,44 +130,45 @@ QJsonObject versionConfig(const VersionInfo &version, const QString &collection)
 void addDiscoveredVersions(const QString &collection, const QSet<QString> &configuredPackages,
                            QSet<QString> ids, QVector<VersionInfo> *versions)
 {
-    const QString suffix = QStringLiteral("合击单机");
+    const QString suffix = QStringLiteral("Offline");
     const QString patchSuffix = QStringLiteral("补丁");
     for (const QFileInfo &entry : QDir(collection).entryInfoList(
-             {QStringLiteral("*合击单机")}, QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+             {QStringLiteral("*Offline")}, QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
         const QString package = entry.absoluteFilePath();
-        if (configuredPackages.contains(package.toCaseFolded()) || FileOperations::isLink(package))
+        if (entry.fileName().size() <= suffix.size() ||
+            configuredPackages.contains(package.toCaseFolded()) || FileOperations::isLink(package))
             continue;
 
         const QDir directory(package);
         VersionInfo version;
         version.package = package;
-        version.name = entry.fileName().chopped(suffix.size()) + QStringLiteral("合击");
-        version.patchDir = directory.filePath(version.name + patchSuffix);
-        if (!QFileInfo(version.patchDir).isDir()) {
-            const QStringList matches = directory.entryList({QStringLiteral("*补丁")}, QDir::Dirs);
-            if (matches.size() == 1)
-                version.patchDir = directory.filePath(matches.first());
-        }
-        if (FileOperations::isLink(version.patchDir))
-            continue;
-        const QDir patch(version.patchDir);
-        const QString preferred = version.name + QStringLiteral(".exe");
-        const QStringList launchers = patch.entryList({QStringLiteral("*.exe")}, QDir::Files);
-        if (QFileInfo(patch.filePath(preferred)).isFile())
-            version.clientExe = preferred;
-        else if (launchers.size() == 1)
-            version.clientExe = launchers.first();
-        else {
-            version.clientExe = preferred;
-            version.issues << QStringLiteral("补丁目录应包含一个配套登录器：%1").arg(version.patchDir);
+        // 压缩包尚未解开时使用实际目录名，不猜测英文目录对应的中文版本名。
+        version.name = entry.fileName();
+        const QStringList patches = directory.entryList({QStringLiteral("*补丁")}, QDir::Dirs | QDir::NoDotAndDotDot);
+        if (patches.size() == 1) {
+            version.patchDir = directory.filePath(patches.first());
+            if (FileOperations::isLink(version.patchDir))
+                continue;
+            const QString name = patches.first().chopped(patchSuffix.size());
+            if (!name.isEmpty())
+                version.name = name;
+            const QDir patch(version.patchDir);
+            const QString preferred = version.name + QStringLiteral(".exe");
+            const QStringList launchers = patch.entryList({QStringLiteral("*.exe")}, QDir::Files);
+            if (QFileInfo(patch.filePath(preferred)).isFile())
+                version.clientExe = preferred;
+            else if (launchers.size() == 1)
+                version.clientExe = launchers.first();
+            else
+                version.issues << QStringLiteral("补丁目录未找到同名登录器，且无法唯一确定配套 EXE：%1").arg(version.patchDir);
+        } else {
+            version.issues << (patches.isEmpty()
+                ? QStringLiteral("未找到补丁目录，版本根目录需要一个以“补丁”结尾的目录：%1").arg(package)
+                : QStringLiteral("发现多个补丁目录，无法自动选择：%1。请保留一个或使用手工配置。").arg(patches.join(QStringLiteral("、"))));
         }
 
-        const QString serverName = entry.fileName().chopped(suffix.size()) + QStringLiteral("服务端");
-        const QDir server(directory.filePath(serverName));
         const QString gameCenter = QStringLiteral("GameCenter.exe");
-        version.serverDir = server.filePath(QStringLiteral("MirServer"));
-        if (QFileInfo(server.filePath(gameCenter)).isFile())
-            version.serverDir = server.absolutePath();
+        version.serverDir = directory.filePath(QStringLiteral("MirServer"));
         version.serverExe = QDir(version.serverDir).filePath(gameCenter);
         version.remoteLauncher = directory.filePath(QStringLiteral("PSERVER/登录器远程配置服务器.exe"));
         version.legacyServerRoots << QStringLiteral("D:\\MirServer");
@@ -185,18 +187,102 @@ void addDiscoveredVersions(const QString &collection, const QSet<QString> &confi
 }
 }
 
+const QStringList &VersionInfo::defaultPathFiles()
+{
+    static const QStringList files{QStringLiteral("Setup.ini"), QStringLiteral("Config.ini"),
+                                   QStringLiteral("DBServer/dbsrc.ini"), QStringLiteral("Mir200/!Setup.txt")};
+    return files;
+}
+
+QString VersionRegistry::pathConfigurationFileName()
+{
+    return QStringLiteral("path_replacement.json");
+}
+
+void VersionRegistry::loadPathConfiguration(VersionInfo *version, bool createMissing)
+{
+    version->pathReplacementFiles = VersionInfo::defaultPathFiles();
+    version->pathConfigurationMessage.clear();
+    version->pathConfigurationGenerated = false;
+    const QString path = QDir(version->package).filePath(pathConfigurationFileName());
+    if (!QFileInfo::exists(path)) {
+        version->pathConfigurationMessage = QStringLiteral("未识别到路径配置文件，已按默认 4 个文件处理。");
+        if (createMissing) {
+            QString error;
+            const QJsonObject defaults{{"schemaVersion", 1},
+                {"files", QJsonArray::fromStringList(VersionInfo::defaultPathFiles())}};
+            if (!FileOperations::write(path, QJsonDocument(defaults).toJson(), &error))
+                version->pathConfigurationMessage += QStringLiteral("\n默认清单创建失败：") + error;
+            else
+                version->pathConfigurationGenerated = true;
+        }
+        return;
+    }
+
+    QByteArray bytes;
+    QString error;
+    QJsonParseError parseError;
+    QJsonObject document;
+    if (FileOperations::read(path, &bytes, &error)) {
+        document = QJsonDocument::fromJson(bytes, &parseError).object();
+        if (parseError.error != QJsonParseError::NoError)
+            error = parseError.errorString();
+        else if (document.value(QStringLiteral("schemaVersion")).toInt() != 1 ||
+                 !document.value(QStringLiteral("files")).isArray() || document.value(QStringLiteral("files")).toArray().isEmpty())
+            error = QStringLiteral("需要 schemaVersion=1 和非空 files 数组。");
+    }
+    QStringList files;
+    QSet<QString> seen;
+    if (error.isEmpty()) {
+        for (const QJsonValue &value : document.value(QStringLiteral("files")).toArray()) {
+            const QString relative = QDir::fromNativeSeparators(value.toString());
+            if (!FileOperations::isRelativePath(relative) || seen.contains(relative.toCaseFolded())) {
+                error = QStringLiteral("files 必须是无重复的服务端相对文件路径，不能包含绝对路径或上级目录。");
+                break;
+            }
+            seen.insert(relative.toCaseFolded());
+            files.append(relative);
+        }
+    }
+    if (!error.isEmpty()) {
+        // 已存在但无效的清单不能被默认文件列表覆盖。
+        version->pathReplacementFiles.clear();
+        version->pathConfigurationMessage = QStringLiteral("路径配置文件无效：%1\n%2")
+            .arg(QDir::toNativeSeparators(path), error);
+        return;
+    }
+    version->pathReplacementFiles = files;
+}
+
+void VersionRegistry::refreshPathConfiguration(const QString &id)
+{
+    if (id.isEmpty()) return;
+    for (VersionInfo &version : m_versions) {
+        if (version.id != id) continue;
+        if (!QFileInfo(version.package).isDir()) return;
+        const bool generated = version.pathConfigurationGenerated;
+        const QString notice = version.pathConfigurationMessage;
+        loadPathConfiguration(&version, !version.awaitingExtraction);
+        // 自动发现刚生成的默认清单，其首次选择仍需提示曾使用默认配置。
+        if (generated && version.pathConfigurationMessage.isEmpty() && version.pathReplacementFiles == VersionInfo::defaultPathFiles())
+            version.pathConfigurationMessage = notice;
+        version.pathConfigurationGenerated = false;
+        return;
+    }
+}
+
 VersionRegistry::VersionRegistry(const QString &appDir) : m_appDir(appDir)
 {
 }
 
 QString VersionRegistry::collectionDir() const
 {
-    return QDir(m_appDir).filePath(QStringLiteral("合击集合版本"));
+    return QDir(m_appDir).filePath(QStringLiteral("cqbb"));
 }
 
 QString VersionRegistry::clientDir() const
 {
-    return QDir(collectionDir()).filePath(QStringLiteral("客户端_原始"));
+    return QDir(collectionDir()).filePath(QStringLiteral("client"));
 }
 
 QString VersionRegistry::configPath() const
@@ -250,7 +336,7 @@ bool VersionRegistry::prepareClient(QString *error) const
     return FileOperations::write(statePath, QJsonDocument(state).toJson(), error);
 }
 
-bool VersionRegistry::reload(QString *error)
+bool VersionRegistry::reload(QString *error, bool createPathConfigurations)
 {
     QByteArray bytes;
     if (QFileInfo::exists(configPath())) {
@@ -294,14 +380,27 @@ bool VersionRegistry::reload(QString *error)
         const QString package = configuredPath(item, QStringLiteral("packageDir"), &invalid);
         if (!package.isEmpty())
             configuredPackages.insert(QDir(collectionDir()).absoluteFilePath(package).toCaseFolded());
+        const VersionInfo *detected = nullptr;
+        if (item.value(QStringLiteral("autoDetected")).toBool() && !package.isEmpty()) {
+            for (const VersionInfo &candidate : discovered) {
+                if (candidate.package.compare(QDir(collectionDir()).filePath(package), Qt::CaseInsensitive) == 0) {
+                    detected = &candidate;
+                    break;
+                }
+            }
+        }
         const QString server = configuredPath(item, QStringLiteral("serverDir"), &invalid);
         const QString exe = configuredPath(item, QStringLiteral("serverExe"), &invalid);
-        const QString patch = configuredPath(item, QStringLiteral("patchDir"), &invalid);
+        // 自动发现但尚未解压或存在歧义时，未知路径保留为空，由检测结果说明原因。
+        const QString patch = detected && item.value(QStringLiteral("patchDir")).toString().isEmpty()
+            ? QString() : configuredPath(item, QStringLiteral("patchDir"), &invalid);
         const QString remote = configuredPath(item, QStringLiteral("remoteLauncher"), &invalid);
-        version.clientExe = configuredPath(item, QStringLiteral("clientExe"), &invalid);
+        version.clientExe = detected && item.value(QStringLiteral("clientExe")).toString().isEmpty()
+            ? QString() : configuredPath(item, QStringLiteral("clientExe"), &invalid);
         if (!exe.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive) ||
             !remote.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive) ||
-            !version.clientExe.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive))
+            (!(detected && version.clientExe.isEmpty()) &&
+             !version.clientExe.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)))
             invalid << QStringLiteral("serverExe / remoteLauncher / clientExe");
         const QJsonValue legacy = item.value(QStringLiteral("legacyServerRoots"));
         if (!legacy.isUndefined() && !legacy.isArray())
@@ -332,7 +431,7 @@ bool VersionRegistry::reload(QString *error)
         version.package = QDir(collectionDir()).filePath(package);
         version.serverDir = QDir(version.package).filePath(server);
         version.serverExe = QDir(version.serverDir).filePath(exe);
-        version.patchDir = QDir(version.package).filePath(patch);
+        version.patchDir = patch.isEmpty() ? QString() : QDir(version.package).filePath(patch);
         version.remoteLauncher = QDir(version.package).filePath(remote);
         if (!version.enabled)
             version.issues << QStringLiteral("已在配置中禁用。");
@@ -343,29 +442,25 @@ bool VersionRegistry::reload(QString *error)
             if (!QFileInfo(file).isFile())
                 version.issues << QStringLiteral("缺少文件：%1").arg(QDir::toNativeSeparators(file));
         }
-        // Re-evaluate generated paths after extraction, retaining the stable ID and user settings.
-        if (item.value(QStringLiteral("autoDetected")).toBool()) {
-            for (const VersionInfo &candidate : discovered) {
-                if (candidate.package.compare(version.package, Qt::CaseInsensitive) == 0) {
-                    const QString id = version.id;
-                    const QString name = version.name;
-                    const bool enabled = version.enabled;
-                    const QStringList roots = version.legacyServerRoots;
-                    version = candidate;
-                    version.id = id;
-                    version.name = name;
-                    version.enabled = enabled;
-                    version.legacyServerRoots = roots;
-                    QJsonObject updated = item;
-                    const QJsonObject paths = versionConfig(version, collectionDir());
-                    for (auto it = paths.begin(); it != paths.end(); ++it)
-                        updated.insert(it.key(), it.value());
-                    if (updated != item) {
-                        persisted.replace(index, updated);
-                        changed = true;
-                    }
-                    break;
-                }
+        // 解压后重新识别实际路径，保留已有 ID、显示名称、禁用状态和旧根路径设置。
+        if (detected) {
+            const QString id = version.id;
+            const QString name = version.name.compare(QFileInfo(version.package).fileName(), Qt::CaseInsensitive) == 0
+                ? detected->name : version.name;
+            const bool enabled = version.enabled;
+            const QStringList roots = version.legacyServerRoots;
+            version = *detected;
+            version.id = id;
+            version.name = name;
+            version.enabled = enabled;
+            version.legacyServerRoots = roots;
+            QJsonObject updated = item;
+            const QJsonObject paths = versionConfig(version, collectionDir());
+            for (auto it = paths.begin(); it != paths.end(); ++it)
+                updated.insert(it.key(), it.value());
+            if (updated != item) {
+                persisted.replace(index, updated);
+                changed = true;
             }
         }
         inspectPackage(&version);
@@ -381,6 +476,10 @@ bool VersionRegistry::reload(QString *error)
         document.insert(QStringLiteral("versions"), persisted);
         if (!FileOperations::write(configPath(), QJsonDocument(document).toJson(), error))
             return false;
+    }
+    for (VersionInfo &version : versions) {
+        if (!version.package.isEmpty() && QFileInfo(version.package).isDir())
+            loadPathConfiguration(&version, createPathConfigurations && !version.awaitingExtraction);
     }
     m_versions = versions;
     return true;
@@ -418,7 +517,7 @@ bool VersionRegistry::extractVersion(const QString &id, QString *error)
     if (!extractArchive(m_appDir, package, selected->archives, false, error))
         return false;
     QString reloadError;
-    if (!reload(&reloadError)) {
+    if (!reload(&reloadError, false)) {
         *error = QStringLiteral("解压完成但刷新版本失败：%1").arg(reloadError);
         return false;
     }

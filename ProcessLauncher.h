@@ -25,5 +25,5 @@ public:
                     Completion done, const QString &target);
     static OperationResult launchResult(const Result &result, const QString &exe, const QString &name);
     static QString runningClient(const QString &clientDir, const QStringList &knownExecutables,
-                                 QString *error);
+                                 QString *error, qint64 *processId = nullptr);
 };

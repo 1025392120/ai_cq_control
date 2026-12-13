@@ -11,9 +11,16 @@
 
 GameController::GameController(QObject *parent)
     : QObject(parent), m_appDir(QCoreApplication::applicationDirPath()), m_registry(m_appDir),
-      m_server(m_process), m_remoteLauncher(m_process), m_clientLauncher(m_process),
+      m_server(m_process), m_gameCenterConfiguration(m_appDir),
+      m_remoteLauncher(m_process), m_clientLauncher(m_process),
       m_patch(m_appDir, m_registry.clientDir())
 {
+    connect(&m_gameCenterConfiguration, &GameCenterConfigurator::busyChanged,
+            this, &GameController::busyChanged);
+    connect(&m_gameCenterConfiguration, &GameCenterConfigurator::completed, this,
+            [this](bool success, const QString &message) {
+        finishGameCenterConfiguration(success, message);
+    });
     connect(&m_patchWatcher, &QFutureWatcher<OperationResult>::finished, this, [this]() {
         const OperationResult result = m_patchWatcher.result();
         m_patchResult = result.message;
@@ -24,22 +31,26 @@ GameController::GameController(QObject *parent)
     });
     connect(&m_pathWatcher, &QFutureWatcher<PathReplacementResult>::finished, this, [this]() {
         const PathReplacementResult result = m_pathWatcher.result();
-        m_pathReport = result.report;
-        emit pathReportChanged();
+        updatePathReport(result);
         refreshPathInspection();
+        if (m_selectingVersion) {
+            const bool success = result.operation.success && m_pathInspection.status == 1;
+            finishVersionSelection(success, (success ? QStringLiteral("自动路径配置成功：\n")
+                : QStringLiteral("自动路径配置完成，存在失败文件：\n")) + result.operation.message);
+            return;
+        }
         setBusy(false);
         emit operationFinished(result.operation.success, QStringLiteral("路径替换"), result.operation.message);
     });
     connect(&m_serverPreparationWatcher, &QFutureWatcher<PathReplacementResult>::finished, this, [this]() {
         const auto result = m_serverPreparationWatcher.result();
-        m_pathReport = result.report;
-        emit pathReportChanged();
+        updatePathReport(result);
         refreshPathInspection();
         if (!result.operation.success || m_pathInspection.status != 1) {
-            finishLaunch(m_serverStart, QStringLiteral("server"), QStringLiteral("启动服务端"), selectedVersion(),
-                         {false, QStringLiteral("启动前路径检查未通过，服务端未启动。\n") +
-                             (result.operation.success ? m_pathInspection.message : result.operation.message)});
-            return;
+            // 路径替换是独立操作，其结果不再作为服务端启动的前置条件。
+            OperationLogger(m_appDir, QStringLiteral("server"), selectedVersion()).write(
+                QStringLiteral("路径替换提示，继续启动服务端"),
+                result.operation.success ? m_pathInspection.message : result.operation.message);
         }
         runConfiguredServer(true);
     });
@@ -57,27 +68,28 @@ GameController::GameController(QObject *parent)
     QSettings settings(QSettings::IniFormat, QSettings::UserScope,
                        QStringLiteral("AutoPy"), QStringLiteral("GameCenterControl"));
     m_selected = settings.value(QStringLiteral("combinedVersion")).toString();
+    m_autoConfigureGameCenter = settings.value(QStringLiteral("startup/autoConfigureGameCenter"), true).toBool();
+    loadNavigationSettings();
     connect(&m_extractionWatcher, &QFutureWatcher<OperationResult>::finished, this, [this]() {
         const OperationResult result = m_extractionWatcher.result();
-        setBusy(false);
         m_extractionStatus = result.success ? 2 : 3;
         m_extractionMessage = result.success ? QStringLiteral("客户端准备成功：原始客户端已解压并验证")
                                              : QStringLiteral("客户端准备失败：") + result.message;
         emit extractionChanged();
-        reloadVersions();
-        if (!result.success) {
-            m_versionMessage = result.message;
-            emit versionsChanged();
-        } else {
-            for (int i = 1; i < m_choices.size(); ++i) {
-                if (m_choices.at(i).toMap().value(QStringLiteral("id")).toString() == m_extractingId) {
-                    selectVersion(i);
-                    break;
-                }
-            }
-        }
         OperationLogger(m_appDir, QStringLiteral("version")).write(QStringLiteral("自动解压"), result.message);
-        emit operationFinished(result.success, QStringLiteral("自动解压版本"), result.message);
+        if (!result.success) {
+            finishVersionSelection(false, QStringLiteral("自动解压失败，未执行路径配置：") + result.message);
+            return;
+        }
+        // 解压后刷新实际目录，保持忙碌状态直到路径检查和配置全部完成。
+        QString error;
+        if (!m_registry.reload(&error)) {
+            finishVersionSelection(false, QStringLiteral("解压完成，但刷新版本失败：") + error);
+            return;
+        }
+        m_choices = m_registry.choices();
+        emit versionsChanged();
+        applyVersionSelection(m_extractingId);
     });
     if (!QFileInfo::exists(m_registry.configPath())) {
         QByteArray defaults;
@@ -93,6 +105,14 @@ GameController::GameController(QObject *parent)
 
 GameController::~GameController()
 {
+    // 先断开环境安装的异步回调，防止成员析构期间继续更新控制器状态。
+    for (auto *process : m_serverIdLauncher.findChildren<QProcess *>()) {
+        process->disconnect();
+        if (process->state() != QProcess::NotRunning) {
+            process->kill();
+            process->waitForFinished(1000);
+        }
+    }
     m_extractionWatcher.waitForFinished();
     m_patchWatcher.waitForFinished();
     m_pathWatcher.waitForFinished();
@@ -192,8 +212,13 @@ void GameController::reloadVersions()
         if (!version())
             m_selected.clear();
         m_versionMessage.clear();
+        m_versionSelection = {};
+        emit versionSelectionChanged();
         resetLaunchStatus();
         m_pathReport.clear();
+        m_pathReportHtml.clear();
+        m_pathResults.clear();
+        m_pathOperation = {};
         emit pathReportChanged();
         m_choices = m_registry.choices();
         log.write(QStringLiteral("成功"), QStringLiteral("已读取 %1 个配置项。").arg(m_choices.size() - 1));
@@ -223,16 +248,25 @@ void GameController::selectVersion(int index)
         return;
     const QString id = item.value(QStringLiteral("id")).toString();
     const VersionInfo *candidate = m_registry.find(id);
+    if (!id.isEmpty() && !candidate)
+        return;
+    m_extractionStatus = 0;
+    m_extractionMessage.clear();
+    emit extractionChanged();
+    m_selectingVersion = !id.isEmpty();
+    m_versionSelection = {m_selectingVersion ? 1 : 0, m_selectingVersion
+        ? QStringLiteral("正在检查所选版本的配置路径…") : QString()};
+    emit versionSelectionChanged();
+    setBusy(true, true);
     if (candidate && (candidate->awaitingExtraction || m_registry.clientNeedsPreparation())) {
         m_extractingId = id;
-        m_versionMessage = m_registry.clientNeedsPreparation()
+        m_extractionMessage = m_registry.clientNeedsPreparation()
             ? QStringLiteral("正在准备原始客户端和 %1，首次解压可能需要较长时间，请稍候……").arg(candidate->name)
             : QStringLiteral("正在解压 %1，请稍候……").arg(candidate->name);
         m_extractionStatus = 1;
-        m_extractionMessage = m_versionMessage;
+        m_versionSelection.message = m_extractionMessage;
+        emit versionSelectionChanged();
         emit extractionChanged();
-        setBusy(true, true);
-        emit versionsChanged();
         VersionRegistry registry = m_registry;
         m_extractionWatcher.setFuture(QtConcurrent::run([registry, id]() mutable {
             QString error;
@@ -241,19 +275,66 @@ void GameController::selectVersion(int index)
         }));
         return;
     }
-    if (m_selected == id || (!id.isEmpty() && !m_registry.find(id)))
+    applyVersionSelection(id);
+}
+
+void GameController::applyVersionSelection(const QString &id)
+{
+    if (!id.isEmpty() && !m_registry.find(id)) {
+        finishVersionSelection(false, QStringLiteral("所选版本在准备完成后不可用，未执行路径配置。"));
         return;
+    }
+    m_registry.refreshPathConfiguration(id);
     m_selected = id;
     QSettings settings(QSettings::IniFormat, QSettings::UserScope,
                        QStringLiteral("AutoPy"), QStringLiteral("GameCenterControl"));
     settings.setValue(QStringLiteral("combinedVersion"), m_selected);
     resetLaunchStatus();
     m_pathReport.clear();
+    m_pathReportHtml.clear();
+    m_pathResults.clear();
+    m_pathOperation = {};
     emit selectionChanged();
     emit pathReportChanged();
     refreshPathInspection();
     const OperationLogger log(m_appDir, QStringLiteral("version"), selectedVersion());
     log.write(QStringLiteral("选择版本"), gameCenterDir());
+    if (id.isEmpty()) {
+        setBusy(false);
+        return;
+    }
+    if (m_pathInspection.status == 2 || m_pathInspection.status == 3) {
+        m_versionSelection.message = QStringLiteral("正在自动配置路径，完成后确认版本选择成功…");
+        emit versionSelectionChanged();
+        beginPathReplacement(*version());
+        return;
+    }
+    const bool success = m_pathInspection.status == 1;
+    m_pathReport = QStringLiteral("版本  %1\n服务端目录  %2\n%3\n\n%4")
+        .arg(selectedVersion(), gameCenterDir(), m_pathInspection.paths, m_pathInspection.message);
+    m_pathReportHtml = QStringLiteral("<p>%1<br/>%2</p>").arg(selectedVersion().toHtmlEscaped(), gameCenterDir().toHtmlEscaped())
+        + m_pathInspection.htmlPaths;
+    m_pathResults = m_pathInspection.files;
+    m_pathOperation = {success ? 2 : 3, m_pathInspection.message};
+    emit pathReportChanged();
+    finishVersionSelection(success, success ? QStringLiteral("路径已与当前目录一致，无需替换。")
+        : QStringLiteral("自动路径配置失败：") + m_pathInspection.message);
+}
+
+void GameController::finishVersionSelection(bool success, const QString &message)
+{
+    m_selectingVersion = false;
+    bool hasSuccess = false;
+    for (const QVariant &file : m_pathResults)
+        hasSuccess = hasSuccess || file.toMap().value(QStringLiteral("status")).toInt() == 2;
+    m_versionSelection = {success ? 2 : 3,
+        (success ? QStringLiteral("选择版本成功：") : hasSuccess ? QStringLiteral("版本已选择，路径配置部分成功：")
+                                                              : QStringLiteral("选择版本失败：")) + message};
+    const OperationLogger log(m_appDir, QStringLiteral("version"), selectedVersion());
+    log.write(success ? QStringLiteral("成功") : QStringLiteral("失败"), m_versionSelection.message);
+    emit versionSelectionChanged();
+    setBusy(false);
+    emit operationFinished(success, QStringLiteral("选择版本"), log.withPath(m_versionSelection.message));
 }
 
 void GameController::refreshPathInspection()
@@ -263,6 +344,15 @@ void GameController::refreshPathInspection()
     if (!selected)
         m_pathInspection.message = QStringLiteral("请选择版本以检查配置路径。");
     emit pathInspectionChanged();
+}
+
+void GameController::updatePathReport(const PathReplacementResult &result)
+{
+    m_pathReport = result.report;
+    m_pathReportHtml = result.htmlReport;
+    m_pathResults = result.files;
+    m_pathOperation = {result.operation.success ? 2 : 3, result.operation.message};
+    emit pathReportChanged();
 }
 
 const VersionInfo *GameController::requireVersion(const QString &category, const QString &operation)
@@ -279,6 +369,7 @@ const VersionInfo *GameController::requireVersion(const QString &category, const
 
 void GameController::resetLaunchStatus()
 {
+    m_gameCenterConfiguration.reset();
     m_serverStart = {0, QStringLiteral("等待启动")};
     m_serverStop = {0, QStringLiteral("等待关闭")};
     m_remote = {0, QStringLiteral("等待启动")};
@@ -328,6 +419,10 @@ void GameController::runServer(bool start)
 {
     if (busy())
         return;
+    if (start) {
+        m_registry.refreshPathConfiguration(m_selected);
+        refreshPathInspection();
+    }
     const QString category = QStringLiteral("server");
     const QString action = start ? QStringLiteral("启动服务端") : QStringLiteral("关闭服务端");
     const auto *selected = requireVersion(category, action);
@@ -338,6 +433,12 @@ void GameController::runServer(bool start)
     const OperationLogger log(m_appDir, category, name);
     log.write(QStringLiteral("开始"), action + QLatin1Char('\n') + QDir::toNativeSeparators(exe));
     if (start) {
+        // 在用户发起本次启动时固定设置，异步检查期间的设置变更只影响下次启动。
+        m_configureBeforeStartup = m_autoConfigureGameCenter;
+        if (m_configureBeforeStartup)
+            m_gameCenterConfiguration.reset();
+        else
+            m_gameCenterConfiguration.skip();
         const VersionInfo copy = *selected;
         const QString appDir = m_appDir;
         setBusy(true, true);
@@ -359,6 +460,10 @@ void GameController::runConfiguredServer(bool start)
     const QString exe = selected->serverExe;
     setBusy(true);
     launchUpdate(start ? m_serverStart : m_serverStop, 1, action + QStringLiteral("中…"));
+    if (start) {
+        beginConfiguredStartup(exe, name);
+        return;
+    }
     m_server.run(exe, start, [this, start, category, action, name](const OperationResult &result) {
         if (result.success)
             launchUpdate(start ? m_serverStop : m_serverStart, 0,
@@ -539,12 +644,26 @@ void GameController::replacePaths()
 {
     if (busy())
         return;
+    m_registry.refreshPathConfiguration(m_selected);
+    refreshPathInspection();
     const auto *selected = requireVersion(QStringLiteral("path_replacement"), QStringLiteral("路径替换"));
     if (!selected)
         return;
-    const VersionInfo copy = *selected;
+    beginPathReplacement(*selected);
+}
+
+void GameController::beginPathReplacement(const VersionInfo &selected)
+{
+    const VersionInfo copy = selected;
     const QString appDir = m_appDir;
-    m_pathReport = QStringLiteral("正在检查 %1的服务端配置…").arg(copy.name);
+    m_pathReport = QStringLiteral("正在配置 %1 的服务端路径…\n服务端目录  %2\n%3")
+        .arg(copy.name, QDir::toNativeSeparators(copy.serverDir), m_pathInspection.paths);
+    m_pathReportHtml = m_pathReport.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br/>"));
+    m_pathResults.clear();
+    m_pathOperation = {1, QStringLiteral("正在独立处理 %1 个配置文件，单个文件失败不会中断其他文件。")
+        .arg(copy.pathReplacementFiles.size())};
+    for (const QString &file : copy.pathReplacementFiles)
+        m_pathResults.append(QVariantMap{{"file", file}, {"status", 1}, {"message", QStringLiteral("等待独立处理")}});
     emit pathReportChanged();
     setBusy(true, true);
     m_pathWatcher.setFuture(QtConcurrent::run([appDir, copy]() {

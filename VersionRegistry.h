@@ -5,6 +5,7 @@
 #include <QVector>
 
 struct VersionInfo {
+    static const QStringList &defaultPathFiles();
     QString id;
     QString name;
     QString package;
@@ -16,6 +17,9 @@ struct VersionInfo {
     QStringList legacyServerRoots;
     QStringList issues;
     QStringList archives;
+    QStringList pathReplacementFiles = defaultPathFiles();
+    QString pathConfigurationMessage;
+    bool pathConfigurationGenerated = false;
     bool awaitingExtraction = false;
     bool enabled = true;
 };
@@ -26,12 +30,15 @@ public:
     QString collectionDir() const;
     QString clientDir() const;
     QString configPath() const;
-    bool reload(QString *error);
+    bool reload(QString *error, bool createPathConfigurations = true);
+    void refreshPathConfiguration(const QString &id);
     bool extractVersion(const QString &id, QString *error);
     bool clientNeedsPreparation() const;
     bool prepareClient(QString *error) const;
     QVariantList choices() const;
     const VersionInfo *find(const QString &id) const;
+    static QString pathConfigurationFileName();
+    static void loadPathConfiguration(VersionInfo *version, bool createMissing);
 
 private:
     QString m_appDir;

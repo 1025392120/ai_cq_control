@@ -5,6 +5,9 @@
 #include "ProcessLauncher.h"
 
 #include <QDir>
+#include <QElapsedTimer>
+#include <QScopeGuard>
+#include <QThread>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
@@ -17,6 +20,11 @@
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <shellapi.h>
+#include <exdisp.h>
+#include <shldisp.h>
+#include <shlobj.h>
+#include <servprov.h>
+#include <wrl/client.h>
 #endif
 
 namespace {
@@ -246,28 +254,119 @@ bool generate(const QString &appDir, const QDir &base, const VersionInfo &versio
 OperationResult launch(const QString &exe, const QString &path)
 {
 #ifdef Q_OS_WIN
+    using Microsoft::WRL::ComPtr;
     const QString program = QDir::toNativeSeparators(exe);
     const QString workingDir = QDir::toNativeSeparators(path);
-    SHELLEXECUTEINFOW info{};
-    info.cbSize = sizeof(info);
-    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-    info.lpFile = reinterpret_cast<LPCWSTR>(program.utf16());
-    info.lpDirectory = reinterpret_cast<LPCWSTR>(workingDir.utf16());
-    info.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&info))
-        return {false, QStringLiteral("登录器启动失败（Windows 错误 %1）。\n%2").arg(GetLastError()).arg(program)};
-    if (!info.hProcess)
-        return {false, QStringLiteral("Windows 未返回登录器进程。\n%1").arg(program)};
-    const DWORD wait = WaitForSingleObject(info.hProcess, 1500);
-    const DWORD pid = GetProcessId(info.hProcess);
-    DWORD exitCode = 0;
-    GetExitCodeProcess(info.hProcess, &exitCode);
-    CloseHandle(info.hProcess);
-    if (wait == WAIT_TIMEOUT)
-        return {true, QStringLiteral("登录器已启动（PID %1）。\n%2").arg(pid).arg(program)};
-    if (wait == WAIT_OBJECT_0)
-        return {false, QStringLiteral("登录器已退出（退出码 %1）。\n%2").arg(exitCode).arg(program)};
-    return {false, QStringLiteral("无法确认登录器的启动状态。\n%1").arg(program)};
+    const auto failure = [&](const QString &stage, HRESULT code) -> OperationResult {
+        return {false, QStringLiteral("登录器启动失败：%1（0x%2）。\n%3")
+            .arg(stage, QString::number(quint32(code), 16).rightJustified(8, QLatin1Char('0')), program)};
+    };
+    DWORD binaryType = 0;
+    if (!GetBinaryTypeW(reinterpret_cast<LPCWSTR>(program.utf16()), &binaryType))
+        return failure(QStringLiteral("程序文件不可执行"), HRESULT_FROM_WIN32(GetLastError()));
+
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(initialized))
+        return failure(QStringLiteral("无法初始化桌面启动组件"), initialized);
+    const auto apartment = qScopeGuard([] { CoUninitialize(); });
+
+    // 从桌面取得自动化对象，让启动上下文与资源管理器双击一致。
+    ComPtr<IShellWindows> windows;
+    HRESULT code = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                                     IID_PPV_ARGS(windows.GetAddressOf()));
+    if (FAILED(code))
+        return failure(QStringLiteral("无法连接资源管理器"), code);
+    VARIANT empty{};
+    long desktopWindow = 0;
+    ComPtr<IDispatch> desktop;
+    code = windows->FindWindowSW(&empty, &empty, SWC_DESKTOP, &desktopWindow,
+                                 SWFO_NEEDDISPATCH, desktop.GetAddressOf());
+    if (code != S_OK || !desktop)
+        return failure(QStringLiteral("无法取得当前桌面"), code == S_OK ? E_FAIL : code);
+    ComPtr<IServiceProvider> services;
+    code = desktop.As(&services);
+    if (FAILED(code))
+        return failure(QStringLiteral("无法访问桌面服务"), code);
+    ComPtr<IShellBrowser> browser;
+    code = services->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(browser.GetAddressOf()));
+    if (FAILED(code))
+        return failure(QStringLiteral("无法取得桌面浏览器"), code);
+    ComPtr<IShellView> view;
+    code = browser->QueryActiveShellView(view.GetAddressOf());
+    if (FAILED(code))
+        return failure(QStringLiteral("无法取得桌面视图"), code);
+    ComPtr<IDispatch> background;
+    code = view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(background.GetAddressOf()));
+    if (FAILED(code))
+        return failure(QStringLiteral("无法取得桌面启动对象"), code);
+    ComPtr<IShellFolderViewDual> folder;
+    code = background.As(&folder);
+    if (FAILED(code))
+        return failure(QStringLiteral("无法访问桌面文件夹"), code);
+    ComPtr<IDispatch> application;
+    code = folder->get_Application(application.GetAddressOf());
+    if (FAILED(code))
+        return failure(QStringLiteral("无法取得桌面应用"), code);
+    ComPtr<IShellDispatch2> shell;
+    code = application.As(&shell);
+    if (FAILED(code))
+        return failure(QStringLiteral("无法访问桌面启动接口"), code);
+
+    BSTR file = SysAllocString(reinterpret_cast<LPCWSTR>(program.utf16()));
+    VARIANT directory{};
+    directory.vt = VT_BSTR;
+    directory.bstrVal = SysAllocString(reinterpret_cast<LPCWSTR>(workingDir.utf16()));
+    VARIANT operation{};
+    operation.vt = VT_BSTR;
+    operation.bstrVal = SysAllocString(L"open");
+    const auto arguments = qScopeGuard([&] {
+        SysFreeString(file);
+        VariantClear(&directory);
+        VariantClear(&operation);
+    });
+    if (!file || !directory.bstrVal || !operation.bstrVal)
+        return failure(QStringLiteral("无法分配启动参数"), E_OUTOFMEMORY);
+    VARIANT show{};
+    show.vt = VT_I4;
+    show.lVal = SW_SHOWNORMAL;
+    code = shell->ShellExecute(file, empty, directory, operation, show);
+    if (FAILED(code))
+        return failure(QStringLiteral("资源管理器未能启动程序"), code);
+
+    // 桌面接口不返回进程句柄，仍按所选版本目录确认程序实际存活。
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 5000) {
+        QString error;
+        qint64 processId = 0;
+        const QString running = ProcessLauncher::runningClient(path, {QFileInfo(exe).fileName()}, &error, &processId);
+        if (!error.isEmpty())
+            return {false, error};
+        if (QDir::cleanPath(running).compare(QDir::cleanPath(exe), Qt::CaseInsensitive) == 0) {
+            const HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                                FALSE, DWORD(processId));
+            if (!process)
+                return failure(QStringLiteral("无法确认登录器进程"), HRESULT_FROM_WIN32(GetLastError()));
+            const auto handle = qScopeGuard([process] { CloseHandle(process); });
+            wchar_t image[32768];
+            DWORD length = 32768;
+            if (!QueryFullProcessImageNameW(process, 0, image, &length))
+                return failure(QStringLiteral("无法确认登录器路径"), HRESULT_FROM_WIN32(GetLastError()));
+            if (QString::fromWCharArray(image, int(length)).compare(program, Qt::CaseInsensitive) != 0)
+                return {false, QStringLiteral("登录器进程路径已变化。\n%1").arg(program)};
+            const DWORD wait = WaitForSingleObject(process, 1500);
+            if (wait == WAIT_TIMEOUT)
+                return {true, QStringLiteral("登录器已启动（PID %1）。\n%2").arg(processId).arg(program)};
+            if (wait == WAIT_FAILED)
+                return failure(QStringLiteral("无法确认登录器状态"), HRESULT_FROM_WIN32(GetLastError()));
+            DWORD exitCode = 0;
+            if (!GetExitCodeProcess(process, &exitCode))
+                return failure(QStringLiteral("无法读取登录器退出码"), HRESULT_FROM_WIN32(GetLastError()));
+            return {false, QStringLiteral("登录器已退出（退出码 %1）。\n%2").arg(exitCode).arg(program)};
+        }
+        QThread::msleep(50);
+    }
+    return {false, QStringLiteral("等待登录器启动超时。\n%1").arg(program)};
 #else
     Q_UNUSED(exe)
     Q_UNUSED(path)

@@ -10,6 +10,8 @@ param(
     [string]$ServerLogDirectory,
     [switch]$SkipServerVerification,
     [switch]$InspectOnly,
+    [switch]$OpenOnly,
+    [int]$PreparedControllerPid = 0,
     [string]$StartButtonText = [regex]::Unescape('\u542f\u52a8\u6e38\u620f\u670d\u52a1\u5668'),
     [string]$StopButtonText = [regex]::Unescape('\u505c\u6b62\u6e38\u620f\u670d\u52a1\u5668')
 )
@@ -20,7 +22,7 @@ $result = [ordered]@{
     schemaVersion=1; invocationId=[guid]::NewGuid().ToString('N')
     success=$false; operationSucceeded=$false; exitCode=3; action=$Action
     inspectOnly=[bool]$InspectOnly; gameCenterPath=$GameCenterPath; controllerPid=$null
-    state='unknown'; serverVerified=$false; verification='not_verified'
+    state='unknown'; serverVerified=$false; controllerExited=$false; verification='not_verified'
     serverExePath=$null; serverPid=$null; stage='validation'; message=''
     finishedAtUtc=$null; elapsedSeconds=0; resultFile=$ResultFile
 }
@@ -59,6 +61,8 @@ try {
     }
     if ($TimeoutSeconds -lt 5 -or $TimeoutSeconds -gt 3600) { throw 'TimeoutSeconds must be between 5 and 3600.' }
     if ($ControllerTimeoutSeconds -lt 1 -or $ControllerTimeoutSeconds -gt 3600) { throw 'Invalid ControllerTimeoutSeconds.' }
+    if ($PreparedControllerPid -lt 0 -or (($OpenOnly -or $PreparedControllerPid -gt 0) -and $Action -ne '1') -or
+        ($OpenOnly -and ($InspectOnly -or $PreparedControllerPid -gt 0))) { throw 'Invalid controller preparation options.' }
     $ControllerTimeoutSeconds=[math]::Min($ControllerTimeoutSeconds,$TimeoutSeconds)
     if ($ResultFile -and [IO.Path]::GetExtension([IO.Path]::GetFullPath($ResultFile)) -ine '.json') { throw 'ResultFile must have a .json extension.' }
     if ($GameCenterPath -notmatch '^[A-Za-z]:[\\/]') { throw 'An absolute drive-qualified EXE path is required.' }
@@ -81,8 +85,32 @@ try {
         if ($configuredRoot -ine $expectedRoot.TrimEnd('\','/')) {
             throw "Config.ini GameDirectory points to a different server: $configuredRoot; expected: $expectedRoot. Run path replacement before starting."
         }
+        # 只检查当前配置要求启动的组件；缺失时不打开控制台，避免弹窗阻塞启动流程。
+        $missingComponents=@()
+        foreach ($component in @(
+            @{ Section='LoginServer'; Relative='LoginSrv\LoginSrv.exe'; CountKey='' },
+            @{ Section='SelGate'; Relative='SelGate\SelGate.exe'; CountKey='GateCount' }
+        )) {
+            $sectionPattern='(?ms)^\['+[regex]::Escape($component.Section)+'\][^\r\n]*\r?\n(?<body>.*?)(?=^\[|\z)'
+            $section=[regex]::Match($configText,$sectionPattern)
+            if (-not $section.Success) { continue }
+            $body=$section.Groups['body'].Value
+            if ($body -notmatch '(?m)^GetStart[ \t]*=[ \t]*1[ \t]*\r?$') { continue }
+            if ($component.CountKey) {
+                $count=[regex]::Match($body,'(?m)^'+[regex]::Escape($component.CountKey)+'[ \t]*=[ \t]*(\d+)[ \t]*\r?$')
+                if ($count.Success -and [int]$count.Groups[1].Value -eq 0) { continue }
+            }
+            $componentPath=Join-Path $expectedRoot $component.Relative
+            if (-not [IO.File]::Exists($componentPath)) {
+                $missingComponents += $component.Section+': '+$componentPath
+            }
+        }
+        if ($missingComponents.Count -gt 0) {
+            $result.verification='missing_components'
+            throw ('Missing enabled server components: '+($missingComponents -join '; ')+'. Supply clean matching files and review antivirus quarantine.')
+        }
     }
-    if (-not $SkipServerVerification -and -not $InspectOnly) {
+    if (-not $SkipServerVerification -and -not $InspectOnly -and -not $OpenOnly) {
         if (-not $ServerExePath) {
             $root=[IO.Path]::GetDirectoryName($target)
             $config=Join-Path $root 'Config.ini'
@@ -188,6 +216,26 @@ public static class BlueWindowApi {
             }
         }
     }
+    function Close-Controller($process) {
+        $result.stage='controller_exit'
+        if (-not $process.HasExited -and -not $process.CloseMainWindow()) {
+            throw 'Cannot request a normal GameCenter exit; check controller dialogs and permissions.'
+        }
+        $closingClock = [Diagnostics.Stopwatch]::StartNew()
+        $confirmedClose = $false
+        while (-not $process.WaitForExit(200) -and $closingClock.Elapsed.TotalSeconds -lt 10) {
+            if ($confirmedClose) { continue }
+            $dialogs = @(Find-CloseConfirmation $process.Id)
+            if ($dialogs.Count -gt 1) { throw 'Multiple controller exit confirmations found.' }
+            if ($dialogs.Count -eq 1) {
+                Select-Confirmation $dialogs[0].Window $dialogs[0].Children $true
+                $confirmedClose = $true
+            }
+        }
+        if (-not $process.HasExited) {
+            throw 'GameCenter did not exit within 10 seconds; check controller dialogs and permissions.'
+        }
+    }
     function Find-ExactProcess([string]$path) {
         foreach ($p in [Diagnostics.Process]::GetProcessesByName([IO.Path]::GetFileNameWithoutExtension($path))) {
             if ($p.HasExited) { continue }
@@ -229,6 +277,9 @@ public static class BlueWindowApi {
     if (-not $startName -or -not $stopName -or $startName -eq $stopName) { throw 'Start/stop captions must be distinct and nonempty.' }
     $matching = @(Find-ExactProcess $target)
     if ($matching.Count -gt 1) { throw 'Multiple processes use the supplied EXE path; close extra instances first.' }
+    if ($PreparedControllerPid -gt 0 -and ($matching.Count -ne 1 -or $matching[0].Id -ne $PreparedControllerPid)) {
+        throw 'The prepared GameCenter process changed or exited; refusing to restart or use another controller.'
+    }
     if ($matching.Count -eq 1 -and -not $InspectOnly) {
         $threads = @($matching[0].Threads)
         $suspended = @($threads | Where-Object {
@@ -243,7 +294,8 @@ public static class BlueWindowApi {
     }
     $controllerConfig = Join-Path ([IO.Path]::GetDirectoryName($target)) 'Config.ini'
     $reloadConfiguration = $false
-    if ($matching.Count -eq 1 -and $Action -eq '1' -and -not $InspectOnly -and
+    # 配置向导已完成保存和重新加载时，按已验证的 PID 继续启动，不再因配置时间变化重开控制台。
+    if ($matching.Count -eq 1 -and $Action -eq '1' -and -not $InspectOnly -and $PreparedControllerPid -eq 0 -and
         [IO.File]::Exists($controllerConfig) -and
         [IO.File]::GetLastWriteTime($controllerConfig) -gt $matching[0].StartTime) {
         $controls = @(
@@ -261,23 +313,7 @@ public static class BlueWindowApi {
     if ($reloadConfiguration) {
         [Console]::Error.WriteLine('Reloading stopped GameCenter because Config.ini changed after it started.')
         $previous = $matching[0]
-        if (-not $previous.CloseMainWindow()) {
-            throw 'Close the stopped GameCenter window and retry so it can read the updated Config.ini.'
-        }
-        $closingClock = [Diagnostics.Stopwatch]::StartNew()
-        $confirmedClose = $false
-        while (-not $previous.WaitForExit(200) -and $closingClock.Elapsed.TotalSeconds -lt 10) {
-            if ($confirmedClose) { continue }
-            $dialogs = @(Find-CloseConfirmation $previous.Id)
-            if ($dialogs.Count -gt 1) { throw 'Multiple controller exit confirmations found.' }
-            if ($dialogs.Count -eq 1) {
-                Select-Confirmation $dialogs[0].Window $dialogs[0].Children $true
-                $confirmedClose = $true
-            }
-        }
-        if (-not $previous.HasExited) {
-            throw 'Close the stopped GameCenter window and retry so it can read the updated Config.ini.'
-        }
+        Close-Controller $previous
         $matching = @()
     }
     if ($matching.Count -eq 1) { $controller = $matching[0] }
@@ -310,15 +346,18 @@ public static class BlueWindowApi {
             if ([BlueWindowApi]::IsWindowVisible($window) -and [BlueWindowApi]::IsWindowEnabled($window)) {
                 $dialogText = Get-DialogText $window $children
                 if ($dialogText -match $closeQuestion) {
-                    if ($InspectOnly) { throw 'GameCenter is waiting for confirmation to close the controller.' }
+                    if ($InspectOnly -or $OpenOnly) { throw 'GameCenter is waiting for confirmation to close the controller.' }
                     if ($closePrompt -ne $window) {
                         Select-Confirmation $window $children $false
                         $closePrompt = $window
                     }
                     $lastReason='Waiting for GameCenter to dismiss the controller exit confirmation.'
-                } elseif (-not $InspectOnly -and -not $confirmed -and $dialogText -match $question) {
+                } elseif (-not $InspectOnly -and -not $OpenOnly -and -not $confirmed -and $dialogText -match $question) {
                     Select-Confirmation $window $children $true
                     $clicked = $true; $confirmed = $true
+                } elseif ([BlueWindowApi]::Class($window) -eq '#32770' -and $dialogText) {
+                    $result.verification='controller_dialog'
+                    throw "GameCenter displayed an unexpected dialog; startup stopped: $dialogText"
                 }
             }
             foreach ($child in $children) {
@@ -340,6 +379,10 @@ public static class BlueWindowApi {
             $state = if ($button.Caption -eq $stopName) { 'running' } else { 'stopped' }
             $result.state=$state
             if ($InspectOnly) { $result.verification='controller_only'; Finish-Result 0 'Inspection complete; no button was clicked.' }
+            if ($OpenOnly) {
+                $result.verification='controller_ready'
+                Finish-Result 0 'Controller is ready; no game-server start button was clicked.'
+            }
             if ($state -eq $desired) {
                 if ($SkipServerVerification) { $result.verification='controller_only'; Finish-Result 0 "Controller reports $desired; game-engine verification was explicitly skipped." }
                 $result.stage='server_verification'
@@ -353,8 +396,14 @@ public static class BlueWindowApi {
                 }
                 $servers=@(Find-ExactProcess $ServerExePath)
                 if ($Action -eq '0' -and $servers.Count -eq 0) {
+                    # 先确认引擎停止，再正常退出本次匹配的控制台，避免提前退出影响服务端保存。
+                    Close-Controller $controller
+                    if (@(Find-ExactProcess $target).Count -gt 0 -or @(Find-ExactProcess $ServerExePath).Count -gt 0) {
+                        throw 'GameCenter or the matching engine is still running after shutdown.'
+                    }
+                    $result.controllerExited=$true
                     $result.serverVerified=$true; $result.verification='server_stopped'
-                    Finish-Result 0 'Game server stopped; the matching engine process is absent.'
+                    Finish-Result 0 'Game server stopped; the matching engine and GameCenter have exited.'
                 }
                 if ($Action -eq '1' -and $servers.Count -eq 1) {
                     $result.serverPid=$servers[0].Id
