@@ -12,15 +12,76 @@ internal static class GameCenterConfigurationFixture
     private static void Main(string[] args)
     {
         Application.EnableVisualStyles();
+        string modeFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "fixture-mode.txt");
+        string mode = args.Length > 0 ? args[0] : File.Exists(modeFile) ? File.ReadAllText(modeFile).Trim() : "success";
+        if (Path.GetFileNameWithoutExtension(Application.ExecutablePath).Equals("RunGate", StringComparison.OrdinalIgnoreCase)) {
+            string serverRoot = Path.GetDirectoryName(AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar));
+            string gatewayMode = File.ReadAllText(Path.Combine(serverRoot, "fixture-mode.txt")).Trim();
+            var gateway = new Form { Text = "Gateway fixture", Width = 320, Height = 180 };
+            gateway.Shown += delegate {
+                if (gatewayMode != "gateway-no-prompt") {
+                    var activation = new Form { Text = "\u6e38\u620f\u7f51\u5173", Width = 300, Height = 170 };
+                    var input = new TextBox { Left = 12, Top = 42, Width = 250 };
+                    var ok = new Button { Text = "\u786e\u5b9a(&O)", Left = 90, Top = 78 };
+                    activation.Controls.Add(new Label { Text = "\u8bf7\u8f93\u5165\u7a0b\u5e8f\u6fc0\u6d3b\u7801\uff1a", Left = 12, Top = 18, Width = 250 });
+                    activation.Controls.Add(input);
+                    activation.Controls.Add(ok);
+                    activation.Shown += delegate { File.WriteAllText(Path.Combine(serverRoot, "gateway-prompt.txt"), "ready"); };
+                    ok.Click += delegate {
+                        File.AppendAllText(Path.Combine(serverRoot, "activation-order.txt"), "gateway" + Environment.NewLine);
+                        if (gatewayMode != "gateway-failed" && input.Text == File.ReadAllText(Path.Combine(serverRoot, "accepted-gateway-code.txt")).Trim()) {
+                            activation.DialogResult = DialogResult.OK;
+                            activation.Close();
+                            File.WriteAllText(Path.Combine(serverRoot, "gateway-accepted.txt"), "accepted");
+                        }
+                    };
+                    if (activation.ShowDialog(gateway) != DialogResult.OK) { gateway.Close(); return; }
+                }
+            };
+            Application.Run(gateway);
+            return;
+        }
         if (Path.GetFileNameWithoutExtension(Application.ExecutablePath).Equals("M2Server", StringComparison.OrdinalIgnoreCase)) {
+            string serverRoot = Path.GetDirectoryName(AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar));
+            string engineModeFile = Path.Combine(serverRoot, "fixture-mode.txt");
+            string engineMode = File.Exists(engineModeFile) ? File.ReadAllText(engineModeFile).Trim() : "success";
             var engine = new Form { Text = "M2 fixture", Width = 360, Height = 200 };
-            engine.Controls.Add(new TextBox { Multiline = true, Dock = DockStyle.Fill, Text = "\u670d\u52a1\u5668\u521d\u59cb\u5316\u6210\u529f" });
-            engine.Shown += delegate { ShowWindow(engine.Handle, 4); };
+            var initialization = new TextBox { Multiline = true, Dock = DockStyle.Fill };
+            engine.Controls.Add(initialization);
+            engine.Shown += delegate {
+                ShowWindow(engine.Handle, 4);
+                if (engineMode.StartsWith("activation-", StringComparison.Ordinal) ||
+                    engineMode == "gateway-first" || engineMode == "gateway-simultaneous" ||
+                    engineMode == "gateway-late" || engineMode == "gateway-m2-second") {
+                    if (engineMode == "gateway-simultaneous" || engineMode == "gateway-first" || engineMode == "gateway-m2-second") {
+                        var waiting = Stopwatch.StartNew();
+                        string marker = engineMode == "gateway-first" ? "gateway-accepted.txt" : "gateway-prompt.txt";
+                        while (!File.Exists(Path.Combine(serverRoot, marker)) && waiting.ElapsedMilliseconds < 5000) System.Threading.Thread.Sleep(10);
+                    }
+                    var activation = new Form { Text = engineMode == "activation-unrelated" ? "Other input" : "\u7a0b\u5e8f\u6fc0\u6d3b\u7801", Width = 280, Height = 160 };
+                    var input = new TextBox { Left = 12, Top = 20, Width = 235 };
+                    var ok = new Button { Text = "OK", Left = 70, Top = 65 };
+                    activation.Controls.Add(input);
+                    activation.Controls.Add(ok);
+                    int attempts = 0;
+                    ok.Click += delegate {
+                        ++attempts;
+                        File.AppendAllText(Path.Combine(serverRoot, "activation-trace.txt"), "attempt:" + attempts + Environment.NewLine);
+                        File.AppendAllText(Path.Combine(serverRoot, "activation-order.txt"), "engine" + Environment.NewLine);
+                        string acceptedCode = File.ReadAllText(Path.Combine(serverRoot, "accepted-code.txt")).Trim();
+                        if (engineMode != "activation-failed" && input.Text == acceptedCode) {
+                            activation.DialogResult = DialogResult.OK;
+                            activation.Close();
+                        }
+                    };
+                    if (activation.ShowDialog(engine) != DialogResult.OK) { engine.Close(); return; }
+                }
+                initialization.Text = "\u670d\u52a1\u5668\u521d\u59cb\u5316\u6210\u529f";
+                File.WriteAllText(Path.Combine(serverRoot, "engine-ready.txt"), "ready");
+            };
             Application.Run(engine);
             return;
         }
-        string modeFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "fixture-mode.txt");
-        string mode = args.Length > 0 ? args[0] : File.Exists(modeFile) ? File.ReadAllText(modeFile).Trim() : "success";
         string trace = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "trace.txt");
         Action<string> record = value => File.AppendAllText(trace, value + Environment.NewLine);
         var form = new Form { Text = "BLUE\u6e38\u620f\u63a7\u5236\u53f0 [Fixture]", Width = 600, Height = 400 };
@@ -34,6 +95,20 @@ internal static class GameCenterConfigurationFixture
         var serverButton = new Button { Text = "\u542f\u52a8\u6e38\u620f\u670d\u52a1\u5668(&S)", Left = 200, Top = 220, Width = 180 };
         control.Controls.Add(serverButton);
         Process serverProcess = null;
+        Process gatewayProcess = null;
+        var gatewayTimer = new Timer { Interval = 50 };
+        Action startGateway = () => {
+            var info = new ProcessStartInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RunGate\\RunGate.exe"));
+            info.UseShellExecute = true;
+            info.WindowStyle = ProcessWindowStyle.Hidden;
+            gatewayProcess = Process.Start(info);
+        };
+        gatewayTimer.Tick += delegate {
+            if (File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine-ready.txt"))) {
+                gatewayTimer.Stop();
+                startGateway();
+            }
+        };
         form.FormClosing += delegate(object sender, FormClosingEventArgs e) {
             record("exit:requested");
             if (mode == "close-blocked") {
@@ -55,15 +130,21 @@ internal static class GameCenterConfigurationFixture
         serverButton.Click += delegate {
             if (serverProcess == null || serverProcess.HasExited) {
                 record("start");
+                if (mode.StartsWith("gateway-", StringComparison.Ordinal) && mode != "gateway-late") startGateway();
                 var info = new ProcessStartInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Mir200\\M2Server.exe"));
                 info.UseShellExecute = true;
                 info.WindowStyle = ProcessWindowStyle.Hidden;
                 serverProcess = Process.Start(info);
+                if (mode == "gateway-late") gatewayTimer.Start();
                 serverButton.Text = "\u505c\u6b62\u6e38\u620f\u670d\u52a1\u5668(&T)";
             } else {
                 record("stop");
                 serverProcess.CloseMainWindow();
                 serverProcess.WaitForExit(3000);
+                if (gatewayProcess != null && !gatewayProcess.HasExited) {
+                    gatewayProcess.CloseMainWindow();
+                    gatewayProcess.WaitForExit(3000);
+                }
                 serverButton.Text = "\u542f\u52a8\u6e38\u620f\u670d\u52a1\u5668(&S)";
             }
         };

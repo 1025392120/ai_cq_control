@@ -1,3 +1,4 @@
+#include "VersionPackageCleaner.h"
 #include "ClientLauncher.h"
 #include "FileOperations.h"
 #include "PatchManager.h"
@@ -23,6 +24,7 @@
 #include <QQuickWindow>
 #include <QQuickTextDocument>
 #include <QSettings>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QStorageInfo>
 #include <QTemporaryDir>
@@ -455,6 +457,50 @@ void offlineDiscovery()
     check(registry.reload(&error) && findPackage("qingyunOffline") &&
               PathReplacement::inspect(*findPackage("qingyunOffline")).status == 1,
           QStringLiteral("all four direct MirServer configuration paths are current after selection"), error);
+
+    const auto hasPersistedPackage = [&](const QString &folder) {
+        const QJsonArray saved = QJsonDocument::fromJson(get(registry.configPath())).object().value("versions").toArray();
+        for (const QJsonValue &value : saved)
+            if (value.toObject().value("packageDir").toString() == folder) return true;
+        return false;
+    };
+    const QString removedRoot = QDir(temp.path()).filePath(QStringLiteral("moved-outside-cqbb"));
+    if (!check(QDir(temp.path()).relativeFilePath(collection.filePath("ambiguousOffline")).startsWith("cqbb/") &&
+               QDir().rename(collection.filePath("ambiguousOffline"), removedRoot),
+               QStringLiteral("move an incomplete configured package entirely outside cqbb"))) return;
+    QJsonObject stale = manualItem;
+    stale.insert("id", "removed-invalid");
+    stale.insert("name", QStringLiteral("已移除的武顿合击"));
+    stale.insert("packageDir", "wdOffline");
+    stale.insert("autoDetected", true);
+    stale.insert("clientExe", "");
+    stale.insert("patchDir", "");
+    QJsonObject current = QJsonDocument::fromJson(get(registry.configPath())).object();
+    QJsonArray staleVersions = current.value("versions").toArray();
+    staleVersions.prepend(stale);
+    current.insert("versions", staleVersions);
+    put(registry.configPath(), QJsonDocument(current).toJson());
+    check(registry.reload(&error) && !findPackage("ambiguousOffline") && !hasPersistedPackage("ambiguousOffline") &&
+              !hasPersistedPackage("wdOffline"),
+          QStringLiteral("deleted roots are pruned from the list and JSON before empty fields can cause configuration errors"), error);
+    check(findPackage("multiExeOffline") && hasPersistedPackage("multiExeOffline") &&
+              !findPackage("multiExeOffline")->issues.isEmpty() && findPackage("manualOffline") &&
+              findPackage("qingyunOffline") && findPackage("qingyunOffline")->id == "retained-qingyun",
+          QStringLiteral("existing incomplete packages and surviving manual/custom configuration remain intact"));
+    VersionRegistry restarted(temp.path());
+    const QByteArray cleaned = get(registry.configPath());
+    check(restarted.reload(&error) && restarted.choices() == registry.choices() && get(registry.configPath()) == cleaned,
+          QStringLiteral("restart does not resurrect deleted packages or rewrite the cleaned configuration"), error);
+    check(QDir().rename(removedRoot, collection.filePath("ambiguousOffline")) && registry.reload(&error) &&
+              findPackage("ambiguousOffline") && hasPersistedPackage("ambiguousOffline"),
+          QStringLiteral("a package copied back into cqbb is discovered again"), error);
+    QProcess removedSelection;
+    removedSelection.start(runner, {QStringLiteral("--deleted-selection-child")});
+    const bool selectionFinished = removedSelection.waitForFinished(15000);
+    const QString selectionOutput = QString::fromLocal8Bit(removedSelection.readAllStandardError());
+    check(selectionFinished && removedSelection.exitCode() == 0,
+          QStringLiteral("refresh clears a deleted selected version and its saved selection"), selectionOutput);
+    qInfo().noquote() << selectionOutput;
 }
 
 void versionPathProfiles()
@@ -1346,6 +1392,53 @@ int main(int argc, char **argv)
     QGuiApplication app(argc, argv);
     const QStringList args = app.arguments();
     const QString mode = args.value(1);
+    const int cleanupResult = VersionPackageCleaner::runHelper(args);
+    if (cleanupResult >= 0) return cleanupResult;
+    if (mode == QStringLiteral("--benefits-ui")) {
+        QTemporaryDir preferences;
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferences.path());
+        GameController controller;
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&](const QList<QQmlError> &errors) {
+            for (const auto &item : errors) warnings.append(item.toString());
+        });
+        engine.rootContext()->setContextProperty(QStringLiteral("gameController"), &controller);
+        engine.load(QUrl(QStringLiteral("qrc:/main.qml")));
+        if (!check(!engine.rootObjects().isEmpty(), QStringLiteral("load benefits UI"))) return 1;
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        auto *button = findItem(window->contentItem(), QStringLiteral("benefitsButton"));
+        auto *settings = findItem(window->contentItem(), QStringLiteral("settingsButton"));
+        auto *popup = window->findChild<QObject *>(QStringLiteral("benefitsPopup"));
+        if (!check(button && settings && popup, QStringLiteral("find red-envelope benefits button and popup"))) return 1;
+        QTest::qWait(100);
+        check(button->mapToScene(QPointF(button->width(), 0)).x() < settings->mapToScene(QPointF()).x(),
+              QStringLiteral("benefits button sits beside settings with a gap"));
+        QMetaObject::invokeMethod(button, "clicked");
+        QTest::qWait(200);
+        auto *message = popup->findChild<QQuickItem *>(QStringLiteral("benefitsMessage"));
+        auto *picture = popup->findChild<QQuickItem *>(QStringLiteral("benefitsGroupImage"));
+        const QString expected = QStringLiteral("使用过程中有任何问题都可以添加下的QQ群找群主解决！\n群内架设有免费的合击版本可以体验！！！\n球球群：\n1060021803");
+        check(popup->property("visible").toBool() && message && message->property("text").toString() == expected,
+              QStringLiteral("benefits popup displays the exact supplied message"));
+        check(picture && picture->property("status").toInt() == 1 && !QImage(QStringLiteral(":/images/benefits-group.png")).isNull(),
+              QStringLiteral("supplied group image loads from embedded resources"));
+        if (picture && message) {
+            check(qAbs(picture->x() + picture->width() / 2 - picture->parentItem()->width() / 2) < 1 &&
+                      picture->y() >= message->y() + message->height(),
+                  QStringLiteral("image is horizontally centered below the message"));
+        }
+        QMetaObject::invokeMethod(popup, "close");
+        QTest::qWait(200);
+        check(!popup->property("visible").toBool() && !controller.busy(), QStringLiteral("closing benefits leaves other operations available"));
+        window->resize(650, 400);
+        QMetaObject::invokeMethod(button, "clicked");
+        QTest::qWait(100);
+        check(popup->property("width").toReal() <= window->width() && popup->property("height").toReal() <= window->height(),
+              QStringLiteral("benefits popup fits the minimum window size"));
+        check(warnings.isEmpty(), QStringLiteral("benefits UI has no QML binding or layout warnings"), warnings.join(QLatin1Char('\n')));
+        return failures ? 1 : 0;
+    }
     if (mode == QStringLiteral("--version-path-profiles")) {
         versionPathProfiles();
         return failures ? 1 : 0;
@@ -1410,6 +1503,14 @@ int main(int argc, char **argv)
             : expected.first() == QStringLiteral("environment") ? 1 : expected.first() == QStringLiteral("patch") ? 2
             : expected.first() == QStringLiteral("paths") ? 3 : 4;
         check(window->property("currentPage").toInt() == firstPage, QStringLiteral("restored UI selects the first visible page"));
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--refresh-version-registry")) {
+        if (args.value(2).isEmpty()) return 2;
+        VersionRegistry registry(args.value(2));
+        QString error;
+        check(registry.reload(&error, false), QStringLiteral("refresh actual version registry without changing server files"), error);
+        for (const QVariant &choice : registry.choices()) qInfo().noquote() << choice.toMap().value("name").toString();
         return failures ? 1 : 0;
     }
     if (mode == QStringLiteral("--offline-discovery")) {
@@ -1962,6 +2063,21 @@ int main(int argc, char **argv)
 #endif
         return failures ? 1 : 0;
     }
+    if (mode == QStringLiteral("--activation-wrapper")) {
+        ProcessLauncher launcher;
+        ServerManager server(launcher);
+        QEventLoop loop;
+        bool finished = false;
+        const bool expected = args.value(3) == QStringLiteral("1");
+        server.run(args.value(2), true, [&](const OperationResult &result) {
+            check(result.success == expected && (expected || result.message.contains(QStringLiteral("激活失败"))),
+                  QStringLiteral("embedded activation handling returns the correct startup status"), result.message);
+            finished = true;
+            loop.quit();
+        });
+        if (!finished) loop.exec();
+        return failures ? 1 : 0;
+    }
     if (mode == QStringLiteral("--real-gamecenter-cycle")) {
         // Explicit opt-in acceptance against the supplied real installation. No fixtures,
         // version discovery, or production configuration rewriting are involved here.
@@ -2290,6 +2406,392 @@ int main(int argc, char **argv)
               QStringLiteral("selected version persists across controller restart"));
         return failures ? 1 : 0;
     }
+    if (mode == QStringLiteral("--deleted-selection-child")) {
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                          QDir(app.applicationDirPath()).filePath(QStringLiteral("test-settings")));
+        GameController controller;
+        VersionRegistry registry(app.applicationDirPath());
+        QString error;
+        if (!check(registry.reload(&error) && !controller.selectedVersion().isEmpty(),
+                   QStringLiteral("restore the selected fixture before deleting its directory"), error)) return 1;
+        QSettings preferences(QSettings::IniFormat, QSettings::UserScope,
+                              QStringLiteral("AutoPy"), QStringLiteral("GameCenterControl"));
+        const auto *selected = registry.find(preferences.value(QStringLiteral("combinedVersion")).toString());
+        if (!check(selected != nullptr, QStringLiteral("find the selected fixture package"))) return 1;
+        const QString package = selected->package;
+        const QString moved = QDir(app.applicationDirPath()).filePath(QStringLiteral("removed-selected-fixture"));
+        const QByteArray originalConfiguration = get(registry.configPath());
+        if (!check(QDir(app.applicationDirPath()).relativeFilePath(package).startsWith(QStringLiteral("cqbb/")) &&
+                   QDir().rename(package, moved), QStringLiteral("move only the selected temporary package outside cqbb"))) return 1;
+        const auto restore = qScopeGuard([&] {
+            QDir().rename(moved, package);
+            put(registry.configPath(), originalConfiguration);
+        });
+        controller.reloadVersions();
+        preferences.sync();
+        check(controller.selectedVersion().isEmpty() && controller.versionIndex() == 0 &&
+                  controller.gameCenterDir().isEmpty() && !preferences.contains(QStringLiteral("combinedVersion")),
+              QStringLiteral("deleted selection resets the UI fields and persistent selected-version key"));
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--reextract-child")) {
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                          QDir(app.applicationDirPath()).filePath(QStringLiteral("test-settings")));
+        GameController controller;
+        const QString id = args.value(2);
+        VersionRegistry registry(app.applicationDirPath());
+        QString error;
+        if (!check(registry.reload(&error) && registry.find(id), QStringLiteral("load isolated reextraction fixture"), error)) return 1;
+        const VersionInfo original = *registry.find(id);
+        const QDir package(original.package);
+        const QString setup = QDir(original.serverDir).filePath(QStringLiteral("Setup.ini"));
+        const QString configuration = package.filePath(VersionRegistry::pathConfigurationFileName());
+        const QString archive = package.filePath(original.archives.first());
+        const QByteArray configBefore = get(configuration);
+        const QByteArray archiveBefore = get(archive);
+        const QByteArray baseBefore = get(QDir(registry.clientDir()).filePath(QStringLiteral("data/common.wzl")));
+        put(package.filePath(QStringLiteral("怪物过滤.txt")), "local monster filter must survive");
+        put(package.filePath(QStringLiteral("物品过滤.txt")), "local item filter must survive");
+        const QByteArray monsterBefore = get(package.filePath(QStringLiteral("怪物过滤.txt")));
+        const QByteArray itemBefore = get(package.filePath(QStringLiteral("物品过滤.txt")));
+        QStringList warnings;
+        QQmlApplicationEngine engine;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors) warnings.append(error.toString());
+        });
+        engine.rootContext()->setContextProperty(QStringLiteral("gameController"), &controller);
+        engine.load(QUrl(QStringLiteral("qrc:/main.qml")));
+        if (!check(!engine.rootObjects().isEmpty(), QStringLiteral("load reextraction QML interface"))) return 1;
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        auto *button = findItem(window->contentItem(), QStringLiteral("reextractVersion"));
+        if (!check(button && button->isEnabled(), QStringLiteral("QML reextraction button restores enabled state"))) return 1;
+        check(controller.canReextractVersion(), QStringLiteral("restored extracted version enables reextraction"));
+        put(setup, "dirty configuration must be removed\r\n");
+        put(package.filePath(QStringLiteral("MirServer/runtime-only.tmp")), "old generated server file");
+        put(package.filePath(QStringLiteral("客户端/data/generated.tmp")), "old generated client file");
+        const QString readOnlyDirectory = package.filePath(QStringLiteral("MirServer/Mir200/Envir/MonItems"));
+        QDir().mkpath(readOnlyDirectory);
+#ifdef Q_OS_WIN
+        const QString nativeReadOnlyDirectory = QDir::toNativeSeparators(readOnlyDirectory);
+        check(SetFileAttributesW(reinterpret_cast<LPCWSTR>(nativeReadOnlyDirectory.utf16()),
+                                  FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY),
+              QStringLiteral("reproduce ccOffline read-only MonItems directory"));
+        const QString nativeClientFile = QDir::toNativeSeparators(package.filePath(QStringLiteral("客户端/data/generated.tmp")));
+        check(SetFileAttributesW(reinterpret_cast<LPCWSTR>(nativeClientFile.utf16()), FILE_ATTRIBUTE_READONLY),
+              QStringLiteral("prepare a read-only generated client file"));
+#endif
+        put(package.filePath(QStringLiteral("keep-root.txt")), "unrelated root file");
+        put(package.filePath(QStringLiteral("old-unlisted-folder/subdir/old.tmp")), "stale contents outside archive manifest");
+#ifdef Q_OS_WIN
+        const QString hiddenRoot = QDir::toNativeSeparators(package.filePath(QStringLiteral("old-unlisted-folder")));
+        check(SetFileAttributesW(reinterpret_cast<LPCWSTR>(hiddenRoot.utf16()), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM),
+              QStringLiteral("prepare hidden and system leftovers outside archive manifest"));
+#endif
+        QSignalSpy completed(&controller, &GameController::operationFinished);
+        bool verifiedBeforeExtraction = false;
+        bool receivedDeleteCounts = false;
+        QSignalSpy progressSignals(&controller, &GameController::preparationProgressChanged);
+        QObject::connect(&controller, &GameController::preparationProgressChanged, &controller, [&] {
+            bool verified = false;
+            for (const QVariant &value : controller.preparationSteps()) {
+                const QVariantMap item = value.toMap();
+                const QString phase = item.value("phase").toString();
+                if (phase == QStringLiteral("delete") && item.value("total").toLongLong() > 0)
+                    receivedDeleteCounts = true;
+                if (phase == QStringLiteral("verify") && item.value("status").toInt() == 2) verified = true;
+                if (phase == QStringLiteral("extract") && item.value("status").toInt() == 1 && controller.busy())
+                    verifiedBeforeExtraction = verified;
+            }
+        });
+        controller.reextractVersion();
+        check(controller.busy() && !controller.canReextractVersion() && !button->isEnabled(),
+              QStringLiteral("reextraction disables controller and QML button while busy"));
+        if (completed.isEmpty()) completed.wait(45000);
+        check(!completed.isEmpty() && completed.last().first().toBool() && !controller.busy() &&
+                  controller.canReextractVersion() && button->isEnabled() && controller.pathStatus() == 1 && controller.versionSelectionStatus() == 2,
+              QStringLiteral("cleanup extraction and path replacement finish as one selection operation"), controller.versionSelectionMessage());
+        auto *panel = findItem(window->contentItem(), QStringLiteral("versionPreparationProgress"));
+        auto *verifyProgress = findItem(window->contentItem(), QStringLiteral("preparationStep-verify"));
+        auto *pathProgress = findItem(window->contentItem(), QStringLiteral("preparationStep-paths"));
+        check(verifiedBeforeExtraction && receivedDeleteCounts && progressSignals.size() > 6,
+              QStringLiteral("live progress confirms deletion counts and zero residuals before extraction starts"));
+        auto *selectionIndicator = findItem(window->contentItem(), QStringLiteral("versionSelectionIndicator"));
+        check(panel && !panel->isVisible() && verifyProgress && verifyProgress->property("status").toInt() == 2 &&
+                  verifyProgress->property("statusMessage").toString().contains(QStringLiteral("残留 0 项")) &&
+                  pathProgress && pathProgress->property("status").toInt() == 2 && selectionIndicator &&
+                  selectionIndicator->property("statusMessage").toString() == QStringLiteral("重新解压已成功"),
+              QStringLiteral("successful reextraction hides progress and shows success beside the reextract button"));
+        check(!get(setup).contains("dirty") && !package.exists(QStringLiteral("MirServer/runtime-only.tmp")) &&
+                  !package.exists(QStringLiteral("客户端")) && !package.exists(QStringLiteral("MirServer/Mir200/Envir/MonItems")) &&
+                  !package.exists(QStringLiteral("keep-root.txt")) && !package.exists(QStringLiteral("old-unlisted-folder")),
+              QStringLiteral("all non-preserved root contents and generated client are removed before reextraction"));
+        check(get(configuration) == configBefore && get(archive) == archiveBefore &&
+                  get(package.filePath(QStringLiteral("怪物过滤.txt"))) == monsterBefore &&
+                  get(package.filePath(QStringLiteral("物品过滤.txt"))) == itemBefore &&
+                  get(QDir(registry.clientDir()).filePath(QStringLiteral("data/common.wzl"))) == baseBefore,
+              QStringLiteral("three protected files source archive and shared client remain byte-for-byte unchanged"));
+        check(controller.selectedVersion() == QStringLiteral("压缩前配置名称"),
+              QStringLiteral("display name stays independent of extracted patch directory name"));
+        const QByteArray readySetup = get(setup);
+        put(archive, "invalid RAR");
+        check(registry.reload(&error) && !registry.reextractVersion(id, &error) && get(setup) == readySetup,
+              QStringLiteral("corrupt archive is rejected before any extracted files are deleted"), error);
+        completed.clear();
+        controller.reextractVersion();
+        if (controller.busy()) completed.wait(30000);
+        auto *failureDetails = findItem(window->contentItem(), QStringLiteral("preparationFailureDetails"));
+        auto *failureHint = findItem(window->contentItem(), QStringLiteral("preparationFailureHint"));
+        bool startedExtracting = false;
+        for (const QVariant &value : controller.preparationSteps())
+            startedExtracting = startedExtracting || value.toMap().value("phase").toString() == QStringLiteral("extract");
+        check(!completed.isEmpty() && !completed.last().first().toBool() && panel->isVisible() && failureDetails &&
+                  failureDetails->property("text").toString() == controller.preparationFailure() &&
+                  controller.preparationFailure().contains(QStringLiteral("失败步骤：校验压缩包与清理范围")) &&
+                  controller.preparationFailure().contains(QDir::toNativeSeparators(archive)) &&
+                  controller.preparationFailure().contains(QStringLiteral("工具返回内容")) && !startedExtracting &&
+                  failureHint && failureHint->isVisible() && failureHint->property("text").toString().contains(QStringLiteral("刷新版本")),
+              QStringLiteral("failed validation retains full operation archive path and tool output with refresh instruction"),
+              QStringLiteral("panel=%1 details=%2 equal=%3 hint=%4 extraction=%5\nBackend:\n%6\nUI:\n%7")
+                  .arg(panel->isVisible()).arg(failureDetails != nullptr)
+                  .arg(failureDetails && failureDetails->property("text").toString() == controller.preparationFailure())
+                  .arg(failureHint && failureHint->isVisible()).arg(startedExtracting)
+                  .arg(controller.preparationFailure(), failureDetails ? failureDetails->property("text").toString() : QString()));
+        put(archive, archiveBefore);
+#ifdef Q_OS_WIN
+        const QString nativeSetup = QDir::toNativeSeparators(setup);
+        const HANDLE held = CreateFileW(reinterpret_cast<LPCWSTR>(nativeSetup.utf16()), GENERIC_READ, 0,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (check(held != INVALID_HANDLE_VALUE, QStringLiteral("lock one extracted fixture file"))) {
+            error.clear();
+            check(!registry.reextractVersion(id, &error) && package.exists(QStringLiteral("PSERVER/登录器远程配置服务器.exe")),
+                  QStringLiteral("locked file rejects cleanup before deleting other archive roots"), error);
+            completed.clear();
+            controller.reextractVersion();
+            if (controller.busy()) completed.wait(30000);
+            check(!completed.isEmpty() && !completed.last().first().toBool() && panel->isVisible() &&
+                      controller.preparationFailure().contains(QDir::toNativeSeparators(setup)) &&
+                      controller.preparationFailure().contains(QStringLiteral("检查文件或目录的删除权限")) &&
+                      controller.preparationFailure().contains(QStringLiteral("占用")),
+                  QStringLiteral("failed deletion keeps the exact operation full file path and readable Windows reason"),
+                  controller.preparationFailure());
+            CloseHandle(held);
+        }
+#endif
+        const QByteArray configurationBeforeRefresh = get(registry.configPath());
+        put(registry.configPath(), "invalid JSON for refresh-close verification");
+        controller.reloadVersions();
+        check(!panel->isVisible() && controller.preparationFailure().isEmpty() && controller.preparationSteps().isEmpty(),
+              QStringLiteral("refresh always closes failure details even when version configuration reload fails"));
+        put(registry.configPath(), configurationBeforeRefresh);
+        controller.reloadVersions();
+        put(package.filePath(QStringLiteral(".autopy-reextract.json")), "{\"state\":\"extracting\"}");
+        put(setup, "incomplete extraction");
+        put(package.filePath(QStringLiteral("outside-archive-after-interruption.tmp")), "must be deleted before retry");
+        check(registry.reload(&error) && registry.find(id)->awaitingExtraction,
+              QStringLiteral("interrupted reextraction remains pending after restart"));
+        error.clear();
+        check(registry.extractVersion(id, &error) && !get(setup).contains("incomplete") &&
+                  !package.exists(QStringLiteral(".autopy-reextract.json")) &&
+                  !package.exists(QStringLiteral("outside-archive-after-interruption.tmp")) && get(configuration) == configBefore,
+              QStringLiteral("retry overwrites incomplete extraction and retains configured display name"), error);
+        put(package.filePath(QStringLiteral(".autopy-reextract.json")), "{\"state\":\"cleaning\"}");
+        put(package.filePath(QStringLiteral("MirServer/interrupted-cleanup.tmp")), "must be removed before extraction");
+        check(registry.reload(&error) && registry.extractVersion(id, &error) &&
+                  !package.exists(QStringLiteral("MirServer/interrupted-cleanup.tmp")),
+              QStringLiteral("interrupted cleanup is completed before retrying extraction"), error);
+        controller.reloadVersions();
+        check(!controller.canReextractVersion(), QStringLiteral("unconfigured restored paths keep button disabled"));
+        controller.selectVersion(controller.versionIndex());
+        if (controller.busy()) completed.wait(30000);
+        check(controller.canReextractVersion(), QStringLiteral("successful path configuration enables reextraction again"));
+        check(!controller.reextractOperation() && selectionIndicator->property("statusMessage").toString() == QStringLiteral("路径替换成功"),
+              QStringLiteral("ordinary version selection retains its own success message"));
+        controller.selectVersion(0);
+        check(!controller.canReextractVersion() && !button->isEnabled(), QStringLiteral("clearing selected version disables reextraction"));
+        check(warnings.isEmpty(), QStringLiteral("reextraction QML bindings have no runtime warnings"), warnings.join(QLatin1Char('\n')));
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--delete-version-child")) {
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                          QDir(app.applicationDirPath()).filePath(QStringLiteral("test-settings")));
+        GameController controller;
+        const QString id = args.value(2);
+        const auto select = [&] {
+            for (int i = 1; i < controller.versions().size(); ++i)
+                if (controller.versions().at(i).toMap().value("id").toString() == id) { controller.selectVersion(i); break; }
+            waitVersionSelection(controller);
+        };
+        select();
+        VersionRegistry registry(app.applicationDirPath());
+        QString error;
+        if (!check(registry.reload(&error) && registry.find(id), QStringLiteral("load isolated deletion fixture"), error)) return 1;
+        const VersionInfo version = *registry.find(id);
+        const QDir package(version.package);
+        auto *deletion = qobject_cast<VersionDeletionManager *>(controller.versionDeletion());
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&](const QList<QQmlError> &errors) {
+            for (const auto &item : errors) warnings.append(item.toString());
+        });
+        engine.rootContext()->setContextProperty(QStringLiteral("gameController"), &controller);
+        engine.load(QUrl(QStringLiteral("qrc:/main.qml")));
+        if (!check(deletion && !engine.rootObjects().isEmpty(), QStringLiteral("load independent deletion controller and UI"))) return 1;
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        auto *button = findItem(window->contentItem(), QStringLiteral("deleteVersion"));
+        auto *indicator = findItem(window->contentItem(), QStringLiteral("versionSelectionIndicator"));
+        auto *panel = findItem(window->contentItem(), QStringLiteral("versionPreparationProgress"));
+        check(button && button->isEnabled() && controller.canDeleteVersion(), QStringLiteral("extracted version enables delete button"));
+        auto *confirmation = window->findChild<QObject *>(QStringLiteral("deleteVersionConfirmation"));
+        if (!check(confirmation != nullptr, QStringLiteral("deletion confirmation uses the existing dialog component"))) return 1;
+        const QByteArray setupBeforeConfirmation = get(QDir(version.serverDir).filePath(QStringLiteral("Setup.ini")));
+        QMetaObject::invokeMethod(button, "clicked");
+        check(confirmation->property("visible").toBool() && !controller.busy() && deletion->status() == 0 &&
+                  confirmation->property("message").toString().contains(controller.selectedVersion()) &&
+                  get(QDir(version.serverDir).filePath(QStringLiteral("Setup.ini"))) == setupBeforeConfirmation,
+              QStringLiteral("clicking delete only opens a confirmation for the selected version"));
+        QMetaObject::invokeMethod(confirmation, "close");
+        QMetaObject::invokeMethod(confirmation, "cancelled");
+        check(!controller.busy() && deletion->status() == 0 &&
+                  get(QDir(version.serverDir).filePath(QStringLiteral("Setup.ini"))) == setupBeforeConfirmation,
+              QStringLiteral("cancelling or closing the confirmation never deletes files"));
+        QMetaObject::invokeMethod(button, "clicked");
+        controller.selectVersion(0);
+        QMetaObject::invokeMethod(confirmation, "confirmed");
+        check(!controller.busy() && deletion->status() == 0 &&
+                  get(QDir(version.serverDir).filePath(QStringLiteral("Setup.ini"))) == setupBeforeConfirmation,
+              QStringLiteral("stale confirmation cannot delete a different selected version"));
+        select();
+        put(package.filePath(QStringLiteral("客户端/data/old.tmp")), "old standalone client");
+        put(package.filePath(QStringLiteral("unlisted/nested/old.tmp")), "unlisted old contents");
+        const QString archive = package.filePath(version.archives.first());
+        const QByteArray originalArchive = get(archive);
+        put(archive, "corrupt source archive must never be opened by deletion");
+        QMap<QString, QByteArray> protectedFiles;
+        for (const QString &name : {QStringLiteral("path_replacement.json"), QStringLiteral("怪物过滤.txt"), QStringLiteral("物品过滤.txt"), version.archives.first()})
+            protectedFiles.insert(name, get(package.filePath(name)));
+        const QString pathLog = QDir(app.applicationDirPath()).filePath(QStringLiteral("logs/path_replacement.log"));
+        const QByteArray pathsBefore = get(pathLog);
+        const QByteArray baseBefore = get(QDir(registry.clientDir()).filePath(QStringLiteral("data/common.wzl")));
+        QSignalSpy selectionOperations(&controller, &GameController::operationFinished);
+        QMetaObject::invokeMethod(button, "clicked");
+        QMetaObject::invokeMethod(confirmation, "confirmed");
+        check(controller.busy() && deletion->busy() && !button->isEnabled(), QStringLiteral("deletion has an independent busy lifecycle"));
+        QElapsedTimer timer;
+        timer.start();
+        while (controller.busy() && timer.elapsed() < 30000) QTest::qWait(20);
+        check(!controller.busy() && deletion->status() == 2 && !controller.canDeleteVersion() && !controller.canReextractVersion(),
+              QStringLiteral("deletion stops after cleanup and disables actions for unpacked contents"), deletion->failureDetails());
+        QStringList remaining;
+        check(VersionPackageCleaner::listRemovable(package.absolutePath(), &remaining, &error) && remaining.isEmpty() &&
+                  !package.exists(QStringLiteral("MirServer")) && !package.exists(QStringLiteral("客户端")),
+              QStringLiteral("delete removes all unpacked and generated client contents"), error);
+        bool preserved = true;
+        for (auto it = protectedFiles.cbegin(); it != protectedFiles.cend(); ++it)
+            preserved = preserved && get(package.filePath(it.key())) == it.value();
+        check(preserved && get(QDir(registry.clientDir()).filePath(QStringLiteral("data/common.wzl"))) == baseBefore,
+              QStringLiteral("delete preserves three local files archive and shared client byte-for-byte"));
+        bool extracted = false;
+        for (const QVariant &step : deletion->steps())
+            extracted = extracted || step.toMap().value("phase").toString() == QStringLiteral("extract");
+        check(!extracted && selectionOperations.isEmpty() && get(pathLog) == pathsBefore,
+              QStringLiteral("deletion never starts extraction version selection or path replacement"));
+        check(indicator->property("statusMessage").toString() == QStringLiteral("删除版本已成功") && !panel->isVisible(),
+              QStringLiteral("deletion shows its own success message and hides completed progress"));
+        check(controller.versions().at(controller.versionIndex()).toMap().value("name").toString().contains(QStringLiteral("待解压")),
+              QStringLiteral("delete refreshes the selected package to awaiting extraction without selecting it"));
+        put(archive, originalArchive);
+        select();
+        check(deletion->status() == 0 && controller.canDeleteVersion() && controller.canReextractVersion() && controller.pathStatus() == 1,
+              QStringLiteral("explicit selection restores extracted contents and preserves reextraction availability"));
+#ifdef Q_OS_WIN
+        const QString setup = QDir::toNativeSeparators(QDir(version.serverDir).filePath(QStringLiteral("Setup.ini")));
+        const HANDLE held = CreateFileW(reinterpret_cast<LPCWSTR>(setup.utf16()), GENERIC_READ, 0,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (check(held != INVALID_HANDLE_VALUE, QStringLiteral("lock a file for deletion failure verification"))) {
+            controller.deleteVersion();
+            timer.restart();
+            while (controller.busy() && timer.elapsed() < 30000) QTest::qWait(20);
+            check(deletion->status() == 3 && panel->isVisible() && deletion->failureDetails().contains(setup) &&
+                      deletion->failureDetails().contains(QStringLiteral("占用")) && package.exists(QStringLiteral("MirServer/GameCenter.exe")),
+                  QStringLiteral("deletion failure retains its exact operation path and reason without extracting"), deletion->failureDetails());
+            CloseHandle(held);
+        }
+#endif
+        controller.reloadVersions();
+        check(deletion->status() == 0 && !panel->isVisible() && controller.canDeleteVersion(),
+              QStringLiteral("refresh dismisses deletion failure independently"));
+        const auto forbidden = VersionPackageCleaner(app.applicationDirPath()).clear(registry.clientDir());
+        check(!forbidden.success && get(QDir(registry.clientDir()).filePath(QStringLiteral("data/common.wzl"))) == baseBefore,
+              QStringLiteral("cleaner rejects deleting the shared original-client directory"));
+        put(package.filePath(QStringLiteral(".autopy-package-cleanup.json")), "{\"state\":\"cleaning\"}");
+        put(package.filePath(QStringLiteral("unfinished-deletion.tmp")), "interrupted cleanup residue");
+        controller.reloadVersions();
+        check(!controller.canReextractVersion() && controller.canDeleteVersion(),
+              QStringLiteral("interrupted deletion is detected without running extraction"));
+        select();
+        check(controller.pathStatus() == 1 && controller.canReextractVersion() &&
+                  !package.exists(QStringLiteral("unfinished-deletion.tmp")) &&
+                  !package.exists(QStringLiteral(".autopy-package-cleanup.json")),
+              QStringLiteral("explicit selection safely recovers an interrupted deletion using the ordinary extraction flow"));
+        check(warnings.isEmpty(), QStringLiteral("deletion QML has no layout or binding warnings"), warnings.join(QLatin1Char('\n')));
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--cleanup-uac-child")) {
+#ifdef Q_OS_WIN
+        VersionRegistry registry(app.applicationDirPath());
+        QString error;
+        if (!check(registry.reload(&error) && registry.find(args.value(2)), QStringLiteral("load isolated UAC fixture"), error)) return 1;
+        const VersionInfo version = *registry.find(args.value(2));
+        const QDir package(version.package);
+        const QString restricted = package.filePath(QStringLiteral("permission-test"));
+        const QString leaf = QDir(restricted).filePath(QStringLiteral("protected.tmp"));
+        put(leaf, "requires administrator DELETE permission");
+        const QByteArray setupBefore = get(QDir(version.serverDir).filePath(QStringLiteral("Setup.ini")));
+        const QString account = QString::fromLocal8Bit(qgetenv("USERDOMAIN")) + QLatin1Char('\\') +
+                                QString::fromLocal8Bit(qgetenv("USERNAME"));
+        const auto acl = [&](const QStringList &options) {
+            QProcess process;
+            process.start(QStringLiteral("icacls.exe"), options);
+            return process.waitForFinished(15000) && process.exitCode() == 0;
+        };
+        const auto restoreAcl = qScopeGuard([&] {
+            if (QFileInfo::exists(restricted)) acl({restricted, QStringLiteral("/reset"), QStringLiteral("/T"), QStringLiteral("/C")});
+        });
+        if (!check(acl({restricted, QStringLiteral("/inheritance:r"), QStringLiteral("/grant:r"),
+                        account + QStringLiteral(":(OI)(CI)(RX,W)"), QStringLiteral("*S-1-5-32-544:(OI)(CI)F"),
+                        QStringLiteral("*S-1-5-18:(OI)(CI)F")}),
+                   QStringLiteral("restrict DELETE only inside the isolated permission fixture"))) return 1;
+        const QString native = QDir::toNativeSeparators(leaf);
+        const HANDLE handle = CreateFileW(reinterpret_cast<LPCWSTR>(native.utf16()), GENERIC_READ | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const DWORD denied = GetLastError();
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        if (!check(handle == INVALID_HANDLE_VALUE && denied == ERROR_ACCESS_DENIED,
+                   QStringLiteral("normal process is genuinely denied DELETE before requesting UAC"))) return 1;
+        bool administratorGranted = false;
+        bool administratorDeletionReported = false;
+        bool administratorVerificationReported = false;
+        registry.setProgressCallback([&](const QString &phase, const QString &, int status, qint64, qint64 total) {
+            if (phase == QStringLiteral("authorization") && status == 2) administratorGranted = true;
+            if (administratorGranted && phase == QStringLiteral("delete") && status == 2 && total > 0)
+                administratorDeletionReported = true;
+            if (administratorGranted && phase == QStringLiteral("verify") && status == 2)
+                administratorVerificationReported = true;
+        });
+        const bool success = registry.reextractVersion(version.id, &error);
+        if (args.value(3) == QStringLiteral("cancel")) {
+            check(!success && error.contains(QStringLiteral("取消")) && QFileInfo::exists(leaf) &&
+                      get(QDir(version.serverDir).filePath(QStringLiteral("Setup.ini"))) == setupBefore,
+                  QStringLiteral("cancelled UAC preserves existing content and never starts extraction"), error);
+        } else {
+            check(success && !QFileInfo::exists(restricted) && !package.exists(QStringLiteral(".autopy-reextract.json")),
+                  QStringLiteral("accepted UAC cleans restricted contents then completes extraction"), error);
+            check(administratorDeletionReported && administratorVerificationReported,
+                  QStringLiteral("administrator child forwards actual deletion and verification progress to caller"));
+        }
+#endif
+        return failures ? 1 : 0;
+    }
     if (mode == QStringLiteral("--registry-archives")) {
         QTemporaryDir temp;
         VersionRegistry registry(temp.path());
@@ -2298,9 +2800,16 @@ int main(int argc, char **argv)
             QStringLiteral("slOffline"), QStringLiteral("mzOffline"), QStringLiteral("ltOffline")};
         for (const QString &name : names)
             put(collection.filePath(name + QStringLiteral("/版本.rar")), "fixture");
+        const auto namedConfig = [](const QString &name) {
+            return QJsonDocument(QJsonObject{{"schemaVersion", 1}, {"displayName", name},
+                {"files", QJsonArray::fromStringList(VersionInfo::defaultPathFiles())}}).toJson();
+        };
+        put(collection.filePath(QStringLiteral("ccOffline/path_replacement.json")), namedConfig(QStringLiteral("配置中的璀璨合击")));
         QString error;
         check(registry.reload(&error) && registry.choices().size() == 6,
               QStringLiteral("discover all five archive-only packages without a config"), error);
+        check(registry.choices().at(1).toMap().value("name").toString() == QStringLiteral("配置中的璀璨合击（待解压）"),
+              QStringLiteral("archive-only display name comes from path configuration before extraction"));
         const QByteArray persisted = get(registry.configPath());
         VersionRegistry restarted(temp.path());
         check(restarted.reload(&error) && restarted.choices() == registry.choices() &&
@@ -2312,6 +2821,7 @@ int main(int argc, char **argv)
                   item.value("selectable").toBool(), QStringLiteral("archive version is visible and selectable"));
         }
         put(collection.filePath(QStringLiteral("newOffline/版本.rar")), "fixture");
+        put(collection.filePath(QStringLiteral("newOffline/path_replacement.json")), namedConfig(QStringLiteral("压缩前配置名称")));
         check(restarted.reload(&error) && restarted.choices().size() == 7,
               QStringLiteral("refresh discovers and persists later packages"), error);
         QString id;
@@ -2326,6 +2836,9 @@ int main(int argc, char **argv)
         put(source.filePath(QStringLiteral("MirServer/GameCenter.exe")), "fixture");
         put(source.filePath(QStringLiteral("PSERVER/登录器远程配置服务器.exe")), "fixture");
         put(source.filePath(QStringLiteral("新增合击补丁/实际登录器.exe")), "fixture");
+        put(source.filePath(QStringLiteral("path_replacement.json")), namedConfig(QStringLiteral("压缩包内旧名称")));
+        put(source.filePath(QStringLiteral("怪物过滤.txt")), "archived monster filter must not replace local changes");
+        put(source.filePath(QStringLiteral("物品过滤.txt")), "archived item filter must not replace local changes");
         for (const QString &relative : PathReplacement::targetFiles())
             put(source.filePath(QStringLiteral("MirServer/") + relative), "Path=D:\\MirServer\\Data\\\r\n");
         const QString archive = collection.filePath(QStringLiteral("newOffline/完整.rar"));
@@ -2353,13 +2866,30 @@ int main(int argc, char **argv)
               QStringLiteral("extract RAR and refresh generated paths"), error);
         const auto *version = restarted.find(id);
         check(version && version->issues.isEmpty() && version->clientExe == QStringLiteral("实际登录器.exe") &&
-                  version->name == QStringLiteral("新增合击") && version->serverDir == collection.filePath("newOffline/MirServer"),
-              QStringLiteral("extraction resolves Chinese display name and direct MirServer path without changing the ID"));
+                  version->name == QStringLiteral("压缩前配置名称") && version->serverDir == collection.filePath("newOffline/MirServer"),
+              QStringLiteral("extraction keeps configured display name and resolves direct MirServer without changing the ID"));
         check(restarted.extractVersion(id, &error), QStringLiteral("already extracted package is reused"), error);
         VersionRegistry finalReload(temp.path());
         check(finalReload.reload(&error) && finalReload.find(id) && finalReload.find(id)->issues.isEmpty(),
               QStringLiteral("extracted paths persist after restart"), error);
-        if (!args.value(2).isEmpty()) {
+        child.start(runner, {QStringLiteral("--reextract-child"), id});
+        const bool reextracted = child.waitForFinished(90000);
+        const QString reextractOutput = QString::fromLocal8Bit(child.readAllStandardError());
+        qInfo().noquote() << reextractOutput;
+        check(reextracted && child.exitCode() == 0, QStringLiteral("reextraction lifecycle and failure isolation"), reextractOutput);
+        child.start(runner, {QStringLiteral("--delete-version-child"), id});
+        const bool deleted = child.waitForFinished(90000);
+        const QString deletionOutput = QString::fromLocal8Bit(child.readAllStandardError());
+        qInfo().noquote() << deletionOutput;
+        check(deleted && child.exitCode() == 0, QStringLiteral("independent deletion lifecycle and reextraction regression"), deletionOutput);
+        if (args.contains(QStringLiteral("--cleanup-uac"))) {
+            child.start(runner, {QStringLiteral("--cleanup-uac-child"), id, args.value(3)});
+            const bool elevated = child.waitForFinished(180000);
+            const QString output = QString::fromLocal8Bit(child.readAllStandardError());
+            qInfo().noquote() << output;
+            check(elevated && child.exitCode() == 0, QStringLiteral("real UAC permission handling"), output);
+        }
+        if (!args.value(2).isEmpty() && !args.value(2).startsWith(QStringLiteral("--"))) {
             VersionRegistry actual(args.value(2));
             check(actual.reload(&error) && actual.choices().size() >= 6,
                   QStringLiteral("actual executable directory retains configured versions and discovers Offline packages"), error);
@@ -2404,6 +2934,86 @@ int main(int argc, char **argv)
         QTimer::singleShot(120000, &app, &QCoreApplication::quit);
         return app.exec();
     }
+    if (mode == QStringLiteral("--real-filter-files")) {
+        const QDir root(QFileInfo(args.value(2)).absoluteFilePath());
+        const QString itemPath = root.filePath(QStringLiteral("物品过滤.txt"));
+        const QString monsterPath = root.filePath(QStringLiteral("怪物过滤.txt"));
+        const QByteArray itemBytes = get(itemPath);
+        const QByteArray monsterBytes = get(monsterPath);
+        LaunchToolsManager tools(app.applicationDirPath());
+        auto wait = [&] {
+            QElapsedTimer clock;
+            clock.start();
+            while (tools.busy() && clock.elapsed() < 20000) QTest::qWait(25);
+        };
+        const auto cleanup = qScopeGuard([&] {
+            wait();
+            tools.closeFilters([](const OperationResult &) {});
+            wait();
+        });
+        tools.toggleItemFilter(root.absolutePath());
+        wait();
+        check(tools.itemFilterOpen(), QStringLiteral("open the actual selected version item filter"), tools.message());
+        tools.toggleMonsterFilter(root.absolutePath());
+        wait();
+        check(tools.itemFilterOpen() && tools.monsterFilterOpen(), QStringLiteral("open both actual version filter files"), tools.message());
+        tools.toggleItemFilter(root.absolutePath());
+        wait();
+        check(!tools.itemFilterOpen() && tools.monsterFilterOpen(), QStringLiteral("close only the actual item filter"));
+        tools.closeFilters([](const OperationResult &) {});
+        wait();
+        check(!tools.hasOpenFilters(), QStringLiteral("both actual editors close normally"), tools.message());
+        check(get(itemPath) == itemBytes && get(monsterPath) == monsterBytes,
+              QStringLiteral("actual filter contents and encodings remain byte-for-byte unchanged"));
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--launch-tools")) {
+        QTemporaryDir temporary(QDir::temp().filePath(QStringLiteral("AutoPy 启动工具 [验收]-XXXXXX")));
+        Fixture fixture(temporary.path());
+        fixture.setup();
+        put(QDir(fixture.client).filePath(QStringLiteral("Data/common.wzl")), "public data");
+        put(QDir(fixture.client).filePath(QStringLiteral("Map/0.map")), "public map");
+        QJsonObject configuration = QJsonDocument::fromJson(get(fixture.registry.configPath())).object();
+        QJsonArray versions = configuration.value("versions").toArray();
+        QJsonObject other = versions.last().toObject();
+        other.insert("id", "other");
+        other.insert("name", QStringLiteral("另一个版本"));
+        other.insert("packageDir", "otherOffline");
+        other.insert("serverDir", "MirServer");
+        versions.append(other);
+        configuration.insert("versions", versions);
+        put(fixture.registry.configPath(), QJsonDocument(configuration).toJson());
+        const QStringList packages{QDir(fixture.registry.collectionDir()).filePath(QStringLiteral("第三套 [BLUE]")),
+                                   QDir(fixture.registry.collectionDir()).filePath(QStringLiteral("otherOffline"))};
+        for (int i = 0; i < packages.size(); ++i) {
+            const QDir package(packages.at(i));
+            const QString server = package.filePath(i == 0 ? QStringLiteral("服务端/MirServer") : QStringLiteral("MirServer"));
+            put(QDir(server).filePath(QStringLiteral("GameCenter.exe")), "fixture");
+            put(package.filePath(QStringLiteral("补丁/客户端.exe")), "invalid executable fixture");
+            put(package.filePath(QStringLiteral("登录器/配置器.exe")), "invalid remote fixture");
+            for (const QString &file : PathReplacement::targetFiles())
+                put(QDir(server).filePath(file), QTextCodec::codecForName("GB18030")->fromUnicode(
+                    QStringLiteral("[GameConf]\r\nGameDirectory=%1\\\r\nPath=%1\\Data\\\r\n").arg(QDir::toNativeSeparators(server))));
+            put(package.filePath(QStringLiteral("物品过滤.txt")), QTextCodec::codecForName("GB18030")->fromUnicode(
+                QStringLiteral("版本%1物品\r\n金牛战甲\r\n").arg(i)));
+            put(package.filePath(QStringLiteral("怪物过滤.txt")), QByteArray::fromHex("fffe") + QTextCodec::codecForName("UTF-16LE")->fromUnicode(
+                QStringLiteral("版本%1怪物\r\n祖玛教主\r\n").arg(i)));
+        }
+        const QByteArray binary = get(app.applicationFilePath());
+        put(QDir(fixture.registry.collectionDir()).filePath(QStringLiteral("GMV17.exe")), binary);
+        put(QDir(fixture.registry.collectionDir()).filePath(QStringLiteral(".autopy-shell-probe")), "GM fixture");
+        const QString runner = fixture.root.filePath(QStringLiteral("AutoPyIntegration.exe"));
+        put(runner, binary);
+        QProcess child;
+        child.start(runner, {QStringLiteral("--launch-tools-child")});
+        const bool finished = child.waitForFinished(150000);
+        const QString output = QString::fromLocal8Bit(child.readAllStandardError());
+        check(finished && child.exitCode() == 0,
+              QStringLiteral("launch tools and native text editors in isolated versions"), output);
+        qInfo().noquote() << output;
+        qInfo().noquote() << child.readAllStandardOutput();
+        return failures ? 1 : 0;
+    }
     if (mode == QStringLiteral("--launcher-lifecycle")) {
         launcherLifecycle();
         return failures ? 1 : 0;
@@ -2432,7 +3042,7 @@ int main(int argc, char **argv)
         put(runner, binary);
         QProcess child;
         child.start(runner, {QStringLiteral("--controller-lifecycle-child"), QStringLiteral("third")});
-        const bool finished = child.waitForFinished(90000);
+        const bool finished = child.waitForFinished(120000);
         const QString output = QString::fromLocal8Bit(child.readAllStandardError());
         check(finished && child.exitCode() == 0,
               QStringLiteral("controller lifecycle in isolated version fixture"), output);
@@ -2516,6 +3126,117 @@ int main(int argc, char **argv)
     QTemporaryDir settings;
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
     GameController controller;
+    if (mode == QStringLiteral("--launch-tools-child")) {
+        auto *tools = qobject_cast<LaunchToolsManager *>(controller.launchTools());
+        QStringList warnings;
+        QQmlApplicationEngine engine;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors) warnings.append(error.toString());
+        });
+        engine.rootContext()->setContextProperty(QStringLiteral("gameController"), &controller);
+        engine.load(QUrl(QStringLiteral("qrc:/main.qml")));
+        if (!check(tools && !engine.rootObjects().isEmpty(), QStringLiteral("load launch tools UI"))) return 1;
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        auto *item = findItem(window->contentItem(), QStringLiteral("itemFilter"));
+        auto *monster = findItem(window->contentItem(), QStringLiteral("monsterFilter"));
+        auto *gm = findItem(window->contentItem(), QStringLiteral("gmAssistant"));
+        auto *dialog = window->findChild<QObject *>(QStringLiteral("resultDialog"));
+        if (!check(item && monster && gm && dialog, QStringLiteral("all tool buttons and result dialog exist"))) return 1;
+        auto wait = [&](const std::function<bool()> &busy) {
+            QElapsedTimer clock;
+            clock.start();
+            while (busy() && clock.elapsed() < 20000) QTest::qWait(25);
+            QTest::qWait(50);
+        };
+        auto select = [&](const QString &id) {
+            for (int i = 0; i < controller.versions().size(); ++i)
+                if (controller.versions().at(i).toMap().value("id").toString() == id) { controller.selectVersion(i); break; }
+            wait([&] { return controller.busy(); });
+        };
+        LaunchToolsManager unrelated(app.applicationDirPath());
+        const QDir unrelatedRoot(QDir(app.applicationDirPath()).filePath(QStringLiteral("unrelated editor")));
+        put(unrelatedRoot.filePath(QStringLiteral("物品过滤.txt")), "unrelated editor stays open");
+        unrelated.toggleItemFilter(unrelatedRoot.absolutePath());
+        wait([&] { return unrelated.busy(); });
+        check(unrelated.itemFilterOpen(), QStringLiteral("prepare an unrelated editor"), unrelated.message());
+        const auto cleanup = qScopeGuard([&] {
+            wait([&] { return tools->busy(); });
+            tools->closeFilters([](const OperationResult &) {});
+            wait([&] { return tools->busy(); });
+            unrelated.closeFilters([](const OperationResult &) {});
+            wait([&] { return unrelated.busy(); });
+            put(QDir(app.applicationDirPath()).filePath(QStringLiteral("cqbb/desktop-stop.flag")), "stop GM fixture");
+            QTest::qWait(300);
+        });
+        select(QStringLiteral("third"));
+        check(controller.selectedVersion() == QStringLiteral("第三套"), QStringLiteral("select first version for its own filter files"));
+        const QDir package(QDir(app.applicationDirPath()).filePath(QStringLiteral("cqbb/第三套 [BLUE]")));
+        const QByteArray originalItem = get(package.filePath(QStringLiteral("物品过滤.txt")));
+        const QByteArray originalMonster = get(package.filePath(QStringLiteral("怪物过滤.txt")));
+        QMetaObject::invokeMethod(item, "clicked");
+        wait([&] { return controller.busy(); });
+        QMetaObject::invokeMethod(monster, "clicked");
+        wait([&] { return controller.busy(); });
+        check(tools->itemFilterOpen() && tools->monsterFilterOpen() &&
+                  item->property("text").toString() == QStringLiteral("关闭物品过滤文件") &&
+                  monster->property("text").toString() == QStringLiteral("关闭怪物过滤文件"),
+              QStringLiteral("both editors open and buttons become close actions"), tools->message());
+        auto color = [](QQuickItem *button) { return button->property("background").value<QObject *>()->property("color").value<QColor>(); };
+        check(color(item) == QColor("#CE5267") && color(monster) == QColor("#CE5267"), QStringLiteral("open file buttons have red backgrounds"));
+        QMetaObject::invokeMethod(item, "clicked");
+        wait([&] { return controller.busy(); });
+        check(!tools->itemFilterOpen() && tools->monsterFilterOpen() && unrelated.itemFilterOpen() && color(item) == QColor("#1C9B79"),
+              QStringLiteral("closing one file restores its green button and preserves other editors"));
+        QMetaObject::invokeMethod(item, "clicked");
+        wait([&] { return controller.busy(); });
+        select(QStringLiteral("other"));
+        check(controller.selectedVersion() == QStringLiteral("另一个版本") && !tools->hasOpenFilters() && unrelated.itemFilterOpen() &&
+                  item->property("text").toString() == QStringLiteral("打开物品过滤文件") &&
+                  monster->property("text").toString() == QStringLiteral("打开怪物过滤文件"),
+              QStringLiteral("version change closes both old files and resets both buttons"));
+        check(get(package.filePath(QStringLiteral("物品过滤.txt"))) == originalItem &&
+                  get(package.filePath(QStringLiteral("怪物过滤.txt"))) == originalMonster,
+              QStringLiteral("GB18030 and UTF-16 files retain their original bytes"));
+        QMetaObject::invokeMethod(item, "clicked");
+        wait([&] { return controller.busy(); });
+        QString wanted = QDir::toNativeSeparators(QDir(app.applicationDirPath()).filePath(QStringLiteral("cqbb/otherOffline/物品过滤.txt")));
+        wanted.replace(QLatin1Char('\''), QStringLiteral("''"));
+        QProcess commandLine;
+        commandLine.start(QStringLiteral("powershell.exe"), {QStringLiteral("-NoProfile"), QStringLiteral("-Command"),
+            QStringLiteral("@(Get-CimInstance Win32_Process -Filter \"Name='notepad.exe'\" | Where-Object {$_.CommandLine.Contains('%1')}).Count").arg(wanted)});
+        check(commandLine.waitForFinished(15000) && commandLine.readAllStandardOutput().trimmed() == "1" && tools->itemFilterOpen(),
+              QStringLiteral("new version opens its own file in a dedicated notepad process"));
+        tools->closeFilters([](const OperationResult &) {});
+        wait([&] { return tools->busy(); });
+        select(QStringLiteral("third"));
+        QFile::remove(package.filePath(QStringLiteral("怪物过滤.txt")));
+        controller.toggleMonsterFilter();
+        check(!tools->monsterFilterOpen() && tools->status() == 3 && tools->message().contains(QStringLiteral("怪物过滤.txt")),
+              QStringLiteral("missing filter is reported without creating an empty file"));
+        controller.versionClientStarted(QStringLiteral("synthetic success"));
+        controller.operationFinished(false, QStringLiteral("启动客户端失败"), QStringLiteral("synthetic failure"));
+        QTest::qWait(50);
+        check(!dialog->property("visible").toBool(), QStringLiteral("client result signals never display a popup"));
+        select(QString());
+        controller.startClient();
+        check(controller.versionClientStatus() == 3 && !dialog->property("visible").toBool(),
+              QStringLiteral("missing client selection reports a red inline failure"));
+        QMetaObject::invokeMethod(gm, "clicked");
+        wait([&] { return controller.busy(); });
+        const QDir collection(QDir(app.applicationDirPath()).filePath(QStringLiteral("cqbb")));
+        const QJsonObject firstGm = QJsonDocument::fromJson(get(collection.filePath(QStringLiteral("desktop-launch.json")))).object();
+        check(tools->status() == 2 && !firstGm.value("pid").toString().isEmpty(), QStringLiteral("GM helper starts from the executable cqbb directory"), tools->message());
+        QMetaObject::invokeMethod(gm, "clicked");
+        wait([&] { return controller.busy(); });
+        check(!dialog->property("visible").toBool() && tools->message().contains(QStringLiteral("已经打开了GM充值助手")) &&
+                  QJsonDocument::fromJson(get(collection.filePath(QStringLiteral("desktop-launch.json")))).object().value("pid") == firstGm.value("pid"),
+              QStringLiteral("repeat GM click shows inline text without a popup or second process"));
+        QMetaObject::invokeMethod(dialog, "close");
+        window->resize(650, 400);
+        QTest::qWait(100);
+        check(warnings.isEmpty(), QStringLiteral("launch tools layout has no QML runtime warnings"), warnings.join(QLatin1Char('\n')));
+        return failures ? 1 : 0;
+    }
     if (mode == QStringLiteral("--ui") || mode == QStringLiteral("--launch-buttons")) {
         ui(controller, mode == QStringLiteral("--launch-buttons"), settings.path());
         return failures ? 1 : 0;
@@ -2570,6 +3291,42 @@ int main(int argc, char **argv)
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         auto *button = findItem(window->contentItem(), QStringLiteral("startClient"));
         if (!check(button && button->isVisible(), QStringLiteral("client launch remains on the game launch page"))) return 1;
+        const QDir other(QDir(app.applicationDirPath()).filePath(QStringLiteral("other version")));
+        const QString otherServerPath = other.filePath(QStringLiteral("MirServer/GameCenter.exe"));
+        const QString otherClientPath = other.filePath(QStringLiteral("客户端/AutoPyProcessFixture.exe"));
+        const QString otherRemotePath = other.filePath(QStringLiteral("PSERVER/AutoPyProcessFixture.exe"));
+        const QByteArray fixtureBinary = get(app.applicationFilePath());
+        for (const QString &path : {otherServerPath, otherClientPath, otherRemotePath}) put(path, fixtureBinary);
+        put(other.filePath(QStringLiteral("MirServer/.autopy-shell-probe")), "other version fixture");
+        const QString unrelatedToolPath = QDir(controller.gameCenterDir()).filePath(QStringLiteral("AutoPyProcessFixture.exe"));
+        put(unrelatedToolPath, fixtureBinary);
+        QProcess otherServer, otherClient, otherRemote, unrelatedTool;
+        otherServer.start(otherServerPath, QStringList{});
+        otherClient.start(otherClientPath, QStringList{});
+        otherRemote.start(otherRemotePath, QStringList{});
+        unrelatedTool.start(unrelatedToolPath, QStringList{});
+        check(otherServer.waitForStarted() && otherClient.waitForStarted() && otherRemote.waitForStarted() && unrelatedTool.waitForStarted(),
+              QStringLiteral("prepare other-version processes with identical executable names"));
+        const auto cleanupOthers = qScopeGuard([&] {
+            for (QProcess *process : {&otherServer, &otherClient, &otherRemote, &unrelatedTool}) {
+                if (process->state() != QProcess::NotRunning) { process->kill(); process->waitForFinished(5000); }
+            }
+        });
+        QTest::qWait(150);
+        QSignalSpy busyChanges(&controller, &GameController::busyChanged);
+        controller.stopGameCenter();
+        controller.stopClient();
+        QString idleError;
+        check(!controller.busy() && busyChanges.isEmpty() && controller.stopStatus() == 0 && controller.clientStopStatus() == 0 &&
+                  controller.stopStatusMessage().contains(QStringLiteral("没有可关闭的服务端")) &&
+                  controller.clientStopMessage().contains(QStringLiteral("没有可关闭的客户端")) &&
+                  ProcessLauncher::runningExecutable(controller.gameCenterExe(), &idleError).isEmpty() && idleError.isEmpty(),
+              QStringLiteral("idle close requests return inline messages without invoking shutdown or opening GameCenter"));
+        check(unrelatedTool.state() == QProcess::Running,
+              QStringLiteral("ordinary tools in the server directory are not treated as running server components"));
+        check(otherServer.state() == QProcess::Running && otherClient.state() == QProcess::Running && otherRemote.state() == QProcess::Running &&
+                  ProcessLauncher::runningExecutable(controller.remoteLauncher(), &idleError).isEmpty() && idleError.isEmpty(),
+              QStringLiteral("other-version server, client and remote processes do not count as closable targets"));
         QSignalSpy started(&controller, &GameController::operationFinished);
         QMetaObject::invokeMethod(button, "clicked");
         if (started.isEmpty()) started.wait(390000);
@@ -2583,6 +3340,28 @@ int main(int argc, char **argv)
         waitAction(controller, QStringLiteral("stopClient"));
         check(controller.clientStopStatus() == 2 && controller.pServerStatus() == 2 && !controller.busy(),
               QStringLiteral("both shutdown outcomes are exposed to QML"));
+        controller.stopClient();
+        check(!controller.busy() && controller.clientStopStatus() == 0 && controller.clientStopMessage().contains(QStringLiteral("没有可关闭的客户端")),
+              QStringLiteral("repeated client close skips shutdown and reports no target"));
+        QProcess clientOnly;
+        clientOnly.start(QDir(controller.versionClientDir()).filePath(QStringLiteral("AutoPyProcessFixture.exe")), QStringList{});
+        check(clientOnly.waitForStarted(), QStringLiteral("prepare client without its remote launcher"));
+        QTest::qWait(100);
+        waitAction(controller, QStringLiteral("stopClient"));
+        clientOnly.waitForFinished(2000);
+        check(controller.clientStopStatus() == 2 && controller.pServerStatus() == 0 && clientOnly.state() == QProcess::NotRunning,
+              QStringLiteral("client-only shutdown does not run a nonexistent remote shutdown"));
+        QProcess remoteOnly;
+        remoteOnly.start(controller.remoteLauncher(), QStringList{});
+        check(remoteOnly.waitForStarted(), QStringLiteral("prepare remaining remote without a client"));
+        QTest::qWait(100);
+        waitAction(controller, QStringLiteral("stopClient"));
+        remoteOnly.waitForFinished(2000);
+        check(controller.clientStopStatus() == 2 && controller.pServerStatus() == 2 && remoteOnly.state() == QProcess::NotRunning &&
+                  controller.clientStopMessage().contains(QStringLiteral("没有可关闭的客户端")),
+              QStringLiteral("remaining remote is cleaned up while reporting that the client was not running"));
+        check(otherServer.state() == QProcess::Running && otherClient.state() == QProcess::Running && otherRemote.state() == QProcess::Running,
+              QStringLiteral("shutdown never closes the other version's processes"));
         waitAction(controller, QStringLiteral("startVersionClient"));
         waitAction(controller, QStringLiteral("stopClient"));
         const QString remote = controller.remoteLauncher();

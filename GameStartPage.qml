@@ -3,6 +3,30 @@ import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
 
 Item {
+    component FilterButton: AppButton {
+        id: filterButton
+        property bool fileOpen: false
+        width: 160
+        height: 34
+        enabled: !gameController.busy && gameController.selectedVersion.length > 0
+        opacity: enabled ? 1 : 0.55
+        contentItem: Text {
+            text: filterButton.text
+            color: "white"
+            font: filterButton.font
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            radius: 8
+            color: filterButton.fileOpen
+                ? (filterButton.down ? "#B64053" : "#CE5267")
+                : (filterButton.down ? "#147C60" : "#1C9B79")
+            border.width: filterButton.visualFocus ? 2 : 0
+            border.color: "#365362"
+        }
+    }
+
     component LaunchRow: RowLayout {
         id: launchRow
 
@@ -43,10 +67,50 @@ Item {
             width: scroll.availableWidth
             spacing: 9
 
-            AppLabel {
-                text: qsTr("启动游戏")
-                font.pixelSize: 22
-                font.bold: true
+            Flow {
+                objectName: "launchToolsRow"
+                Layout.fillWidth: true
+                Layout.preferredHeight: childrenRect.height
+                spacing: 10
+
+                AppLabel {
+                    width: 110
+                    height: 34
+                    text: qsTr("启动游戏")
+                    font.pixelSize: 22
+                    font.bold: true
+                    verticalAlignment: Text.AlignVCenter
+                }
+                AppButton {
+                    objectName: "gmAssistant"
+                    width: 132
+                    height: 34
+                    primary: true
+                    text: qsTr("GM充值助手")
+                    enabled: !gameController.busy
+                    onClicked: gameController.launchTools.startGmAssistant()
+                }
+                FilterButton {
+                    objectName: "itemFilter"
+                    fileOpen: gameController.launchTools.itemFilterOpen
+                    text: fileOpen ? qsTr("关闭物品过滤文件") : qsTr("打开物品过滤文件")
+                    onClicked: gameController.toggleItemFilter()
+                }
+                FilterButton {
+                    objectName: "monsterFilter"
+                    fileOpen: gameController.launchTools.monsterFilterOpen
+                    text: fileOpen ? qsTr("关闭怪物过滤文件") : qsTr("打开怪物过滤文件")
+                    onClicked: gameController.toggleMonsterFilter()
+                }
+            }
+
+            StatusIndicator {
+                objectName: "launchToolsStatus"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 28
+                visible: status !== 0
+                status: gameController.launchTools.status
+                statusMessage: gameController.launchTools.message
             }
 
             GridLayout {

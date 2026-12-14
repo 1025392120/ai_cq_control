@@ -1,6 +1,8 @@
 QT += quick quickcontrols2 concurrent
 CONFIG += c++14
 
+win32: RC_ICONS = $$PWD/icons/autopy.ico
+
 # MSVC2019: interpret Chinese source literals as UTF-8
 win32-msvc*: QMAKE_CXXFLAGS += /utf-8
 
@@ -22,4 +24,4 @@ qnx: target.path = /tmp/$${TARGET}/bin
 else: unix:!android: target.path = /opt/$${TARGET}/bin
 !isEmpty(target.path): INSTALLS += target
 
-DISTFILES +=
+DISTFILES += icons/autopy.svg

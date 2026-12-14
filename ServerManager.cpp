@@ -1,6 +1,7 @@
 #include "ServerManager.h"
 #include "ProcessLauncher.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -73,6 +74,9 @@ void ServerManager::runOperation(const QString &exe, bool starting, bool openOnl
         arguments << QStringLiteral("-OpenOnly") << QStringLiteral("-TimeoutSeconds") << QStringLiteral("20");
     if (controllerPid > 0)
         arguments << QStringLiteral("-PreparedControllerPid") << QString::number(controllerPid);
+    if (starting && !openOnly)
+        arguments << QStringLiteral("-ActivationConfigPath") << QDir::toNativeSeparators(
+            QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("cqbb/server_activation.json")));
     m_launcher.runPowerShell(arguments, QFileInfo(exe).absolutePath(), openOnly ? 35000 : 315000,
         [done, temporary, path, engine, starting, action, openOnly, controllerPid](const ProcessLauncher::Result &process) {
             const QJsonObject result = QJsonDocument::fromJson(process.output).object();
@@ -100,14 +104,25 @@ void ServerManager::runOperation(const QString &exe, bool starting, bool openOnl
                 }
                 const QString message = starting ? QStringLiteral("服务端启动成功，M2 已初始化。")
                                                  : QStringLiteral("服务端已关闭，M2 和 GameCenter 已退出。");
+                const QString activation = starting && result.value(QStringLiteral("activationDetected")).toBool()
+                    ? QStringLiteral("\n自动激活已完成，已依次尝试 %1 个配置激活码。")
+                        .arg(result.value(QStringLiteral("activationAttempts")).toInt()) : QString();
+                const QString gatewayActivation = starting && result.value(QStringLiteral("gatewayActivationDetected")).toBool()
+                    ? QStringLiteral("\n游戏网关自动激活已完成（%1 个网关）。")
+                        .arg(result.value(QStringLiteral("gatewayActivationAttempts")).toInt()) : QString();
                 done({true, message + QStringLiteral("\n") + path + QStringLiteral("\n") +
                             QStringLiteral("M2：") + result.value(QStringLiteral("serverExePath")).toString() +
+                            activation + gatewayActivation +
                             QStringLiteral("\n") +
                             result.value(QStringLiteral("message")).toString()}, actualPid);
                 return;
             }
             QString reason = result.value(QStringLiteral("message")).toString();
-            if (!starting && result.value(QStringLiteral("stage")).toString() == QStringLiteral("controller_exit"))
+            if (result.value(QStringLiteral("verification")).toString() == QStringLiteral("gateway_activation_failed"))
+                reason = QStringLiteral("游戏网关激活失败，服务端启动失败。\n") + reason;
+            else if (result.value(QStringLiteral("verification")).toString() == QStringLiteral("activation_failed"))
+                reason = QStringLiteral("激活码激活失败，服务端启动失败。\n") + reason;
+            else if (!starting && result.value(QStringLiteral("stage")).toString() == QStringLiteral("controller_exit"))
                 reason = QStringLiteral("M2 已停止，但 GameCenter 未能正常退出，请检查控制台弹窗和运行权限。\n") + reason;
             else if (result.value(QStringLiteral("verification")).toString() == QStringLiteral("missing_components"))
                 reason = QStringLiteral("配置要求启动的服务端组件缺失。请从可信且配套的服务端包补齐，并检查安全软件隔离记录。\n") + reason;

@@ -15,7 +15,11 @@
         <file>StatusIndicator.qml</file>
         <file>ServerIdInstallPage.qml</file>
         <file>SettingsPopup.qml</file>
+        <file>BenefitsPopup.qml</file>
+        <file>icons/red-envelope.svg</file>
+        <file>images/benefits-group.png</file>
         <file>icons/settings.svg</file>
+        <file>icons/autopy.png</file>
         <file alias="scripts/Control-BlueGameCenter.ps1">tools/Control-BlueGameCenter.ps1</file>
         <file alias="scripts/Configure-BlueGameCenter.ps1">tools/Configure-BlueGameCenter.ps1</file>
         <file alias="scripts/Invoke-ServerIdCommand.ps1">tools/Invoke-ServerIdCommand.ps1</file>

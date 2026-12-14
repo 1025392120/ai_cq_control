@@ -1,5 +1,7 @@
 #include "VersionRegistry.h"
 #include "FileOperations.h"
+#include "VersionPackageCleaner.h"
+#include "OperationLogger.h"
 
 #include <QDir>
 #include <QCryptographicHash>
@@ -14,8 +16,32 @@
 #include <QDirIterator>
 #include <QLockFile>
 #include <QStandardPaths>
+#include <QTextCodec>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 namespace {
+void reportProgress(const VersionRegistry::Progress &progress, const QString &phase, const QString &message,
+                    int status, qint64 completed = 0, qint64 total = 0)
+{
+    if (progress) progress(phase, message, status, completed, total);
+}
+
+bool packageMissing(const QString &path)
+{
+#ifdef Q_OS_WIN
+    const QString native = QDir::toNativeSeparators(path);
+    if (GetFileAttributesW(reinterpret_cast<LPCWSTR>(native.utf16())) != INVALID_FILE_ATTRIBUTES)
+        return false;
+    const DWORD error = GetLastError();
+    // 只清理明确不存在的目录，不能把无权读取等情况当作用户已删除版本。
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+#else
+    return !QFileInfo::exists(path) && !FileOperations::isLink(path);
+#endif
+}
+
 bool hasClientFiles(const QString &directory)
 {
     auto hasFile = [](const QString &directory, const QStringList &patterns) {
@@ -32,15 +58,8 @@ bool hasClientFiles(const QString &directory)
            hasFile(QDir(directory).filePath(QStringLiteral("Map")), {"*.map"});
 }
 
-bool extractArchive(const QString &appDir, const QString &directory, const QStringList &archives,
-                    bool overwrite, QString *error)
+QString archiveTool(const QString &appDir, bool *sevenZip)
 {
-    if (archives.size() != 1) {
-        *error = QStringLiteral("目录中应保留一个完整 RAR 压缩包：%1").arg(directory);
-        return false;
-    }
-    QString extractor;
-    bool sevenZip = false;
     const QStringList candidates = {
         QDir(appDir).filePath(QStringLiteral("WinRAR/UnRAR.exe")),
         QDir(appDir).filePath(QStringLiteral("tools/UnRAR.exe")),
@@ -55,38 +74,171 @@ bool extractArchive(const QString &appDir, const QString &directory, const QStri
         QStandardPaths::findExecutable(QStringLiteral("7zz.exe"))};
     for (const QString &candidate : candidates) {
         if (QFileInfo(candidate).isFile()) {
-            extractor = candidate;
-            sevenZip = QFileInfo(candidate).fileName().compare(QStringLiteral("7z.exe"), Qt::CaseInsensitive) == 0 ||
+            *sevenZip = QFileInfo(candidate).fileName().compare(QStringLiteral("7z.exe"), Qt::CaseInsensitive) == 0 ||
                        QFileInfo(candidate).fileName().compare(QStringLiteral("7zz.exe"), Qt::CaseInsensitive) == 0;
-            break;
+            return candidate;
         }
     }
+    return {};
+}
+
+QStringList preservedVersionFiles()
+{
+    return VersionPackageCleaner::preservedFiles();
+}
+
+QString archiveFailureDetails(QProcess &process)
+{
+    const auto decode = [&](const QByteArray &bytes) {
+        return process.arguments().contains(QStringLiteral("-scu"))
+            ? QTextCodec::codecForName("UTF-16LE")->toUnicode(bytes) : QString::fromLocal8Bit(bytes);
+    };
+    QString details = QStringLiteral("工具：%1\n退出码：%2")
+        .arg(process.program(), process.error() == QProcess::FailedToStart
+            ? QStringLiteral("程序未启动") : QString::number(process.exitCode()));
+    if (process.error() != QProcess::UnknownError)
+        details += QStringLiteral("\n进程错误：") + process.errorString();
+    const QString output = decode(process.readAllStandardError()) + QLatin1Char('\n') + decode(process.readAllStandardOutput());
+    details += QStringLiteral("\n工具返回内容：\n") + (output.trimmed().isEmpty() ? QStringLiteral("未返回输出。") : output.trimmed());
+    return details;
+}
+
+bool extractArchive(const QString &appDir, const QString &directory, const QStringList &archives,
+                    bool overwrite, QString *error, bool preserveVersionFiles = false,
+                    const VersionRegistry::Progress &progress = {})
+{
+    if (archives.size() != 1) {
+        *error = QStringLiteral("目录中应保留一个完整 RAR 压缩包：%1").arg(directory);
+        return false;
+    }
+    bool sevenZip = false;
+    const QString extractor = archiveTool(appDir, &sevenZip);
     if (extractor.isEmpty()) {
         *error = QStringLiteral("未找到 WinRAR/UnRAR，请安装后重试。\n%1").arg(directory);
         return false;
     }
     const QString archive = QDir(directory).filePath(archives.first());
+    reportProgress(progress, QStringLiteral("extract"), QStringLiteral("正在解压 %1，请稍候…").arg(archives.first()), 1);
     QProcess process;
     process.setWorkingDirectory(directory);
     QStringList arguments;
+    QStringList exclusions;
+    if (preserveVersionFiles) {
+        for (const QString &name : preservedVersionFiles())
+            if (QFileInfo::exists(QDir(directory).filePath(name)))
+                exclusions.append((sevenZip ? QStringLiteral("-x!") : QStringLiteral("-x")) + name);
+    }
     if (sevenZip) {
         arguments << QStringLiteral("x") << QStringLiteral("-y")
                   << (overwrite ? QStringLiteral("-aoa") : QStringLiteral("-aos"))
+                  << exclusions
                   << archive << (QStringLiteral("-o") + QDir::toNativeSeparators(directory));
     } else {
         arguments << QStringLiteral("x")
                   << (overwrite ? QStringLiteral("-o+") : QStringLiteral("-o-"))
-                  << QStringLiteral("-y") << QStringLiteral("-p-") << archive
+                  << QStringLiteral("-y") << QStringLiteral("-p-") << exclusions << archive
                   << (QDir::toNativeSeparators(directory) + QLatin1Char('\\'));
     }
     process.start(extractor, arguments);
     if (!process.waitForStarted() || !process.waitForFinished(-1) || process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-        *error = QStringLiteral("自动解压失败：%1\n%2").arg(archive,
-            process.errorString() + QLatin1Char('\n') +
-            QString::fromLocal8Bit(process.readAllStandardError() + process.readAllStandardOutput()));
+        *error = QStringLiteral("操作：解压版本压缩包\n压缩包：%1\n目标目录：%2\n%3")
+            .arg(QDir::toNativeSeparators(archive), QDir::toNativeSeparators(directory), archiveFailureDetails(process));
         return false;
     }
+    reportProgress(progress, QStringLiteral("extract"), QStringLiteral("%1 解压完成。").arg(archives.first()), 2, 1, 1);
     return true;
+}
+
+QString reextractionMarker(const QString &package)
+{
+    return QDir(package).filePath(QStringLiteral(".autopy-reextract.json"));
+}
+
+bool validateArchiveForCleanup(const QString &appDir, const QString &package, const QStringList &archives,
+                               QString *error, const VersionRegistry::Progress &progress)
+{
+    reportProgress(progress, QStringLiteral("validate"), QStringLiteral("正在校验版本压缩包和清理范围…"), 1);
+    if (archives.size() != 1) {
+        *error = QStringLiteral("目录中应保留一个完整 RAR 压缩包：%1").arg(package);
+        return false;
+    }
+    bool sevenZip = false;
+    const QString extractor = archiveTool(appDir, &sevenZip);
+    const QString archive = QDir(package).filePath(archives.first());
+    if (extractor.isEmpty() || FileOperations::isLink(archive)) {
+        *error = QStringLiteral("找不到解压工具，或压缩包是重定向文件：%1").arg(archive);
+        return false;
+    }
+    auto run = [&](const QStringList &arguments, QByteArray *output) {
+        QProcess process;
+        process.setWorkingDirectory(package);
+        process.start(extractor, arguments);
+        if (!process.waitForStarted() || !process.waitForFinished(-1) ||
+            process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+            *error = QStringLiteral("操作：%1\n压缩包：%2\n目标目录：%3\n%4\n未清理版本，未开始解压。")
+                .arg(arguments.first() == QStringLiteral("t") ? QStringLiteral("校验版本压缩包") : QStringLiteral("读取压缩包文件清单"),
+                     QDir::toNativeSeparators(archive), QDir::toNativeSeparators(package), archiveFailureDetails(process));
+            return false;
+        }
+        *output = process.readAllStandardOutput();
+        return true;
+    };
+    QByteArray output;
+    if (!run({QStringLiteral("t"), QStringLiteral("-p-"), archive}, &output)) return false;
+    const QStringList arguments = sevenZip
+        ? QStringList{QStringLiteral("l"), QStringLiteral("-slt"), QStringLiteral("-sccUTF-8"), QStringLiteral("-p-"), archive}
+        : QStringList{QStringLiteral("lb"), QStringLiteral("-scu"), QStringLiteral("-p-"), archive};
+    if (!run(arguments, &output)) return false;
+    QString listing = sevenZip ? QString::fromUtf8(output) : QTextCodec::codecForName("UTF-16LE")->toUnicode(output);
+    QSet<QString> roots;
+    QSet<QString> rootKeys;
+    bool entries = !sevenZip;
+    for (QString line : listing.split(QLatin1Char('\n'))) {
+        if (line.endsWith(QLatin1Char('\r'))) line.chop(1);
+        if (line.startsWith(QChar(0xfeff))) line.remove(0, 1);
+        if (sevenZip) {
+            if (line == QStringLiteral("----------")) { entries = true; continue; }
+            if (!entries || !line.startsWith(QStringLiteral("Path = "))) continue;
+            line.remove(0, 7);
+        }
+        if (line.isEmpty()) continue;
+        line.replace(QLatin1Char('\\'), QLatin1Char('/'));
+        if (line.endsWith(QLatin1Char('/'))) line.chop(1);
+        if (!FileOperations::isRelativePath(line)) {
+            *error = QStringLiteral("压缩包包含不安全路径，未清理版本：%1").arg(line);
+            return false;
+        }
+        const QString root = line.section(QLatin1Char('/'), 0, 0);
+        // 本地配置、过滤文件和源压缩包均不参与删除。
+        if (preservedVersionFiles().contains(root, Qt::CaseInsensitive) ||
+            root.endsWith(QStringLiteral(".rar"), Qt::CaseInsensitive)) {
+            if (line.contains(QLatin1Char('/'))) {
+                *error = QStringLiteral("压缩包的保留文件与目录冲突：%1").arg(line);
+                return false;
+            }
+            continue;
+        }
+        if (!rootKeys.contains(root.toCaseFolded())) {
+            rootKeys.insert(root.toCaseFolded());
+            roots.insert(root);
+        }
+    }
+    if (roots.isEmpty()) {
+        *error = QStringLiteral("压缩包没有可清理的版本内容，未删除任何文件。");
+        return false;
+    }
+    reportProgress(progress, QStringLiteral("validate"), QStringLiteral("压缩包校验通过。"), 2, 1, 1);
+    return true;
+}
+
+bool cleanArchiveContents(const QString &appDir, const QString &package, const QStringList &archives,
+                          QString *error, const VersionRegistry::Progress &progress = {})
+{
+    error->clear();
+    if (!validateArchiveForCleanup(appDir, package, archives, error, progress)) return false;
+    const OperationResult result = VersionPackageCleaner(appDir).clear(package, progress);
+    if (!result.success) { *error = result.message; return false; }
+    return FileOperations::write(reextractionMarker(package), "{\"state\":\"extracting\"}", error);
 }
 
 QString configuredPath(const QJsonObject &object, const QString &key, QStringList *invalid)
@@ -105,7 +257,8 @@ void inspectPackage(VersionInfo *version)
     version->archives = QDir(version->package).entryList(
         {QStringLiteral("*.rar")}, QDir::Files, QDir::Name);
     version->awaitingExtraction = !version->archives.isEmpty() &&
-        (!QFileInfo(version->serverExe).isFile() || !QFileInfo(version->remoteLauncher).isFile() ||
+        (QFileInfo::exists(reextractionMarker(version->package)) || VersionPackageCleaner::hasPendingCleanup(version->package) ||
+         !QFileInfo(version->serverExe).isFile() || !QFileInfo(version->remoteLauncher).isFile() ||
          version->patchDir.isEmpty() || version->clientExe.isEmpty() ||
          !QFileInfo(QDir(version->patchDir).filePath(version->clientExe)).isFile());
     if (version->awaitingExtraction) {
@@ -177,6 +330,7 @@ void addDiscoveredVersions(const QString &collection, const QSet<QString> &confi
                 version.issues << QStringLiteral("缺少文件：%1").arg(QDir::toNativeSeparators(file));
         }
         inspectPackage(&version);
+        VersionRegistry::loadPathConfiguration(&version, false);
         version.id = QStringLiteral("auto-") + QString::fromLatin1(QCryptographicHash::hash(
             entry.fileName().toCaseFolded().toUtf8(), QCryptographicHash::Sha256).toHex());
         if (!ids.contains(version.id)) {
@@ -210,6 +364,7 @@ void VersionRegistry::loadPathConfiguration(VersionInfo *version, bool createMis
         if (createMissing) {
             QString error;
             const QJsonObject defaults{{"schemaVersion", 1},
+                {"displayName", version->name},
                 {"files", QJsonArray::fromStringList(VersionInfo::defaultPathFiles())}};
             if (!FileOperations::write(path, QJsonDocument(defaults).toJson(), &error))
                 version->pathConfigurationMessage += QStringLiteral("\n默认清单创建失败：") + error;
@@ -225,6 +380,9 @@ void VersionRegistry::loadPathConfiguration(VersionInfo *version, bool createMis
     QJsonObject document;
     if (FileOperations::read(path, &bytes, &error)) {
         document = QJsonDocument::fromJson(bytes, &parseError).object();
+        const QString displayName = document.value(QStringLiteral("displayName")).toString().trimmed();
+        if (parseError.error == QJsonParseError::NoError && !displayName.isEmpty())
+            version->name = displayName;
         if (parseError.error != QJsonParseError::NoError)
             error = parseError.errorString();
         else if (document.value(QStringLiteral("schemaVersion")).toInt() != 1 ||
@@ -307,6 +465,7 @@ bool VersionRegistry::prepareClient(QString *error) const
 {
     if (!clientNeedsPreparation())
         return true;
+    reportProgress(m_progress, QStringLiteral("client"), QStringLiteral("正在准备并解压原始客户端，请稍候…"), 1);
     const QString statePath = QDir(m_appDir).filePath(QStringLiteral("config/base_client.json"));
     if (!QDir().mkpath(QFileInfo(statePath).absolutePath())) {
         *error = QStringLiteral("无法创建原始客户端状态目录：%1").arg(statePath);
@@ -333,7 +492,9 @@ bool VersionRegistry::prepareClient(QString *error) const
         return false;
     }
     state.insert(QStringLiteral("state"), QStringLiteral("ready"));
-    return FileOperations::write(statePath, QJsonDocument(state).toJson(), error);
+    if (!FileOperations::write(statePath, QJsonDocument(state).toJson(), error)) return false;
+    reportProgress(m_progress, QStringLiteral("client"), QStringLiteral("原始客户端准备完成。"), 2, 1, 1);
+    return true;
 }
 
 bool VersionRegistry::reload(QString *error, bool createPathConfigurations)
@@ -363,6 +524,7 @@ bool VersionRegistry::reload(QString *error, bool createPathConfigurations)
     addDiscoveredVersions(collectionDir(), {}, {}, &discovered);
     const QJsonArray array = document.value(QStringLiteral("versions")).toArray();
     QJsonArray persisted = array;
+    QSet<int> removedPackages;
     bool changed = !QFileInfo::exists(configPath());
     for (int index = 0; index < array.size(); ++index) {
         const QJsonObject item = array.at(index).toObject();
@@ -378,6 +540,15 @@ bool VersionRegistry::reload(QString *error, bool createPathConfigurations)
         if (!item.value(QStringLiteral("enabled")).isBool())
             invalid << QStringLiteral("enabled");
         const QString package = configuredPath(item, QStringLiteral("packageDir"), &invalid);
+        if (!package.isEmpty()) {
+            const QString path = QDir(collectionDir()).filePath(package);
+            // 根目录已删除时同步移除旧记录；目录仍在则继续检查完整性和配置字段。
+            if (packageMissing(path)) {
+                removedPackages.insert(index);
+                changed = true;
+                continue;
+            }
+        }
         if (!package.isEmpty())
             configuredPackages.insert(QDir(collectionDir()).absoluteFilePath(package).toCaseFolded());
         const VersionInfo *detected = nullptr;
@@ -467,6 +638,8 @@ bool VersionRegistry::reload(QString *error, bool createPathConfigurations)
         versions.append(version);
     }
     const int configuredCount = versions.size();
+    for (int index = array.size() - 1; index >= 0; --index)
+        if (removedPackages.contains(index)) persisted.removeAt(index);
     addDiscoveredVersions(collectionDir(), configuredPackages, ids, &versions);
     for (int i = configuredCount; i < versions.size(); ++i) {
         persisted.append(versionConfig(versions.at(i), collectionDir()));
@@ -514,8 +687,33 @@ bool VersionRegistry::extractVersion(const QString &id, QString *error)
         return true;
 
     const QString package = selected->package;
-    if (!extractArchive(m_appDir, package, selected->archives, false, error))
+    const QString marker = reextractionMarker(package);
+    const bool pendingCleanup = VersionPackageCleaner::hasPendingCleanup(package);
+    const bool retry = QFileInfo::exists(marker) || pendingCleanup;
+    if (retry) {
+        QByteArray state;
+        if (QFileInfo::exists(marker) && !FileOperations::read(marker, &state, error)) return false;
+        const QString phase = pendingCleanup ? QStringLiteral("cleaning")
+            : QJsonDocument::fromJson(state).object().value(QStringLiteral("state")).toString();
+        if (phase != QStringLiteral("cleaning") && phase != QStringLiteral("extracting")) {
+            *error = QStringLiteral("重新解压状态无效，未继续解压：%1").arg(marker);
+            return false;
+        }
+        // 无论中断发生在清理还是解压阶段，存在任何残留都必须重新清空后再解压。
+        QStringList remaining;
+        const bool listed = VersionPackageCleaner::listRemovable(package, &remaining, error);
+        if ((phase == QStringLiteral("cleaning") || !listed || !remaining.isEmpty()) &&
+            !cleanArchiveContents(m_appDir, package, selected->archives, error, m_progress)) return false;
+        OperationLogger(m_appDir, QStringLiteral("version"), selected->name).write(
+            QStringLiteral("开始重新解压"), QStringLiteral("已确认保留名单外残留 0 项。"));
+    }
+    // 从解压命令中排除已有配置和过滤文件，进程意外退出也不会被包内旧内容覆盖。
+    if (!extractArchive(m_appDir, package, selected->archives, retry, error, true, m_progress))
         return false;
+    if (retry && !QFile::remove(marker)) {
+        *error = QStringLiteral("无法清除重新解压状态：%1").arg(marker);
+        return false;
+    }
     QString reloadError;
     if (!reload(&reloadError, false)) {
         *error = QStringLiteral("解压完成但刷新版本失败：%1").arg(reloadError);
@@ -525,9 +723,28 @@ bool VersionRegistry::extractVersion(const QString &id, QString *error)
     if (!refreshed || refreshed->awaitingExtraction || !refreshed->issues.isEmpty()) {
         *error = QStringLiteral("解压完成，但未识别到完整版本结构：%1\n%2").arg(package,
             refreshed ? refreshed->issues.join(QLatin1Char('\n')) : QString());
+        if (retry) {
+            QString markerError;
+            if (!FileOperations::write(marker, "{\"state\":\"extracting\"}", &markerError))
+                *error += QLatin1Char('\n') + markerError;
+        }
         return false;
     }
     return true;
+}
+
+bool VersionRegistry::reextractVersion(const QString &id, QString *error)
+{
+    error->clear();
+    const VersionInfo *selected = find(id);
+    if (!selected || selected->awaitingExtraction || !selected->issues.isEmpty()) {
+        *error = QStringLiteral("请先成功选择并完成版本解压和路径配置。");
+        return false;
+    }
+    const QString package = selected->package;
+    if (!cleanArchiveContents(m_appDir, package, selected->archives, error, m_progress)) return false;
+    if (!reload(error, false)) return false;
+    return prepareClient(error) && extractVersion(id, error);
 }
 
 const VersionInfo *VersionRegistry::find(const QString &id) const

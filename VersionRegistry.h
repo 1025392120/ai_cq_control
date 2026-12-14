@@ -3,6 +3,8 @@
 #include <QStringList>
 #include <QVariantList>
 #include <QVector>
+#include <functional>
+#include <utility>
 
 struct VersionInfo {
     static const QStringList &defaultPathFiles();
@@ -26,6 +28,7 @@ struct VersionInfo {
 
 class VersionRegistry {
 public:
+    using Progress = std::function<void(const QString &, const QString &, int, qint64, qint64)>;
     explicit VersionRegistry(const QString &appDir);
     QString collectionDir() const;
     QString clientDir() const;
@@ -33,6 +36,8 @@ public:
     bool reload(QString *error, bool createPathConfigurations = true);
     void refreshPathConfiguration(const QString &id);
     bool extractVersion(const QString &id, QString *error);
+    bool reextractVersion(const QString &id, QString *error);
+    void setProgressCallback(Progress progress) { m_progress = std::move(progress); }
     bool clientNeedsPreparation() const;
     bool prepareClient(QString *error) const;
     QVariantList choices() const;
@@ -43,4 +48,5 @@ public:
 private:
     QString m_appDir;
     QVector<VersionInfo> m_versions;
+    Progress m_progress;
 };

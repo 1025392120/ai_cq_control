@@ -103,8 +103,9 @@ OperationResult ProcessLauncher::launchResult(const Result &result, const QStrin
     return {false, QStringLiteral("%1启动失败。\n%2\n%3").arg(name, path, reason)};
 }
 
-QString ProcessLauncher::runningClient(const QString &clientDir, const QStringList &knownExecutables,
-                                       QString *error, qint64 *processId)
+namespace {
+QString findRunningProcess(const QString &clientDir, const QStringList &knownExecutables,
+                           QString *error, qint64 *processId, const QString &exactExecutable, bool knownOnly = false)
 {
     if (processId)
         *processId = 0;
@@ -114,7 +115,7 @@ QString ProcessLauncher::runningClient(const QString &clientDir, const QStringLi
         *error = QStringLiteral("无法枚举客户端进程（Windows 错误 %1）。").arg(GetLastError());
         return {};
     }
-    const QString prefix = QDir::cleanPath(clientDir) + QLatin1Char('/');
+    const QString prefix = QDir::cleanPath(QDir::fromNativeSeparators(clientDir)) + QLatin1Char('/');
     PROCESSENTRY32W entry = {};
     entry.dwSize = sizeof(entry);
     QString found;
@@ -132,7 +133,9 @@ QString ProcessLauncher::runningClient(const QString &clientDir, const QStringLi
             CloseHandle(process);
         if (resolved) {
             const QString path = QDir::fromNativeSeparators(QString::fromWCharArray(buffer, int(length)));
-            if (path.startsWith(prefix, Qt::CaseInsensitive)) {
+            if (path.startsWith(prefix, Qt::CaseInsensitive) &&
+                (exactExecutable.isEmpty() || path.compare(exactExecutable, Qt::CaseInsensitive) == 0) &&
+                (!knownOnly || knownExecutables.contains(QFileInfo(path).fileName(), Qt::CaseInsensitive))) {
                 found = path;
                 if (processId)
                     *processId = entry.th32ProcessID;
@@ -148,6 +151,28 @@ QString ProcessLauncher::runningClient(const QString &clientDir, const QStringLi
     Q_UNUSED(clientDir)
     Q_UNUSED(knownExecutables)
     Q_UNUSED(error)
+    Q_UNUSED(exactExecutable)
+    Q_UNUSED(knownOnly)
     return {};
 #endif
+}
+}
+
+QString ProcessLauncher::runningClient(const QString &clientDir, const QStringList &knownExecutables,
+                                       QString *error, qint64 *processId)
+{
+    return findRunningProcess(clientDir, knownExecutables, error, processId, {});
+}
+
+QString ProcessLauncher::runningExecutable(const QString &exe, QString *error)
+{
+    if (exe.isEmpty()) return {};
+    const QFileInfo file(exe);
+    return findRunningProcess(file.absolutePath(), {file.fileName()}, error, nullptr,
+                              QDir::cleanPath(QDir::fromNativeSeparators(file.absoluteFilePath())));
+}
+
+QString ProcessLauncher::runningExecutable(const QString &directory, const QStringList &executables, QString *error)
+{
+    return findRunningProcess(directory, executables, error, nullptr, {}, true);
 }

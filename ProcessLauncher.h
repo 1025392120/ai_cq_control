@@ -26,4 +26,6 @@ public:
     static OperationResult launchResult(const Result &result, const QString &exe, const QString &name);
     static QString runningClient(const QString &clientDir, const QStringList &knownExecutables,
                                  QString *error, qint64 *processId = nullptr);
+    static QString runningExecutable(const QString &exe, QString *error);
+    static QString runningExecutable(const QString &directory, const QStringList &executables, QString *error);
 };

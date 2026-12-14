@@ -1,7 +1,11 @@
 INCLUDEPATH += $$PWD
-win32: LIBS += -lshell32 -lole32 -loleaut32 -luuid
+win32: LIBS += -lshell32 -lole32 -loleaut32 -luuid -luser32
 
 SOURCES += \
+    $$PWD/VersionPackageCleaner.cpp \
+    $$PWD/VersionDeletionManager.cpp \
+    $$PWD/GameControllerVersionDeletion.cpp \
+    $$PWD/LaunchToolsManager.cpp \
     $$PWD/GameCenterConfigurator.cpp \
     $$PWD/GameControllerConfiguration.cpp \
     $$PWD/GameControllerServerId.cpp \
@@ -19,6 +23,9 @@ SOURCES += \
     $$PWD/gamecontroller.cpp
 
 HEADERS += \
+    $$PWD/VersionPackageCleaner.h \
+    $$PWD/VersionDeletionManager.h \
+    $$PWD/LaunchToolsManager.h \
     $$PWD/GameCenterConfigurator.h \
     $$PWD/ClientLauncher.h \
     $$PWD/FileOperations.h \

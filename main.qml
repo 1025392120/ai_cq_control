@@ -14,7 +14,7 @@ ApplicationWindow {
     minimumHeight: 400
 
     visible: true
-    title: qsTr("GameCenter 控制中心")
+    title: qsTr("小哥版本助手")
 
     // ==========================================
     // 无边框透明窗口
@@ -239,7 +239,7 @@ ApplicationWindow {
                 Text {
                     anchors.centerIn: parent
 
-                    text: qsTr("GameCenter 控制中心")
+                    text: qsTr("小哥版本助手")
 
                     color: "#FFFFFF"
 
@@ -252,6 +252,18 @@ ApplicationWindow {
                 // ==================================
                 // 窗口控制按钮
                 // ==================================
+                Image {
+                    objectName: "applicationIcon"
+                    anchors.left: parent.left
+                    anchors.leftMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.max(16, Math.min(28, titleBar.height * 0.7))
+                    height: width
+                    source: "qrc:/icons/autopy.png"
+                    fillMode: Image.PreserveAspectFit
+                    mipmap: true
+                }
+
                 Row {
                     id: windowButtonRow
 
@@ -260,6 +272,44 @@ ApplicationWindow {
                     anchors.bottom: parent.bottom
 
                     spacing: 0
+
+                    Button {
+                        id: benefitsButton
+                        objectName: "benefitsButton"
+                        width: Math.max(68, root.windowButtonWidth)
+                        height: titleBar.height
+                        Accessible.name: qsTr("福利")
+                        hoverEnabled: true
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("福利")
+                        onClicked: benefitsPopup.open()
+                        contentItem: Item {
+                            Row {
+                                anchors.centerIn: parent
+                                spacing: 6
+                                Image {
+                                    width: Math.max(18, Math.min(26, titleBar.height * 0.65))
+                                    height: width
+                                    source: "qrc:/icons/red-envelope.svg"
+                                    sourceSize.width: width
+                                    sourceSize.height: height
+                                    fillMode: Image.PreserveAspectFit
+                                }
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: qsTr("福利")
+                                    color: "#FFFFFF"
+                                    font.family: "Microsoft YaHei UI"
+                                    font.pixelSize: 13
+                                }
+                            }
+                        }
+                        background: Rectangle {
+                            color: benefitsButton.hovered ? "#33000000" : "transparent"
+                        }
+                    }
+
+                    Item { width: 8; height: titleBar.height }
 
                     Button {
                         id: settingsButton
@@ -594,16 +644,46 @@ ApplicationWindow {
                     onClicked: gameController.reloadVersions()
                 }
 
+                AppButton {
+                    objectName: "reextractVersion"
+                    text: qsTr("重新解压版本")
+                    Layout.preferredHeight: 36
+                    enabled: gameController.canReextractVersion
+                    opacity: enabled ? 1 : 0.45
+                    onClicked: gameController.reextractVersion()
+                }
+
+                AppButton {
+                    objectName: "deleteVersion"
+                    text: qsTr("删除版本")
+                    destructive: true
+                    Layout.preferredHeight: 36
+                    enabled: gameController.canDeleteVersion
+                    opacity: enabled ? 1 : 0.45
+                    onClicked: {
+                        deleteVersionConfirmation.targetVersionIndex = gameController.versionIndex
+                        deleteVersionConfirmation.targetDirectory = gameController.gameCenterDir
+                        deleteVersionConfirmation.showMessage(qsTr("确认删除版本"),
+                            qsTr("确定删除当前版本“%1”的已解压内容吗？\n\n路径配置、过滤文件和版本压缩包会保留。")
+                                .arg(gameController.selectedVersion), 2)
+                    }
+                }
+
                 StatusIndicator {
                     objectName: "versionSelectionIndicator"
                     Layout.fillWidth: true
                     Layout.preferredHeight: 36
-                    visible: gameController.versionSelectionStatus !== 0
-                    status: gameController.versionSelectionStatus
-                    statusMessage: status === 1 ? qsTr("正在处理版本…")
-                        : status === 2 ? qsTr("路径替换成功")
+                    visible: gameController.versionDeletion.status !== 0 || gameController.versionSelectionStatus !== 0
+                    status: gameController.versionDeletion.status !== 0 ? gameController.versionDeletion.status : gameController.versionSelectionStatus
+                    statusMessage: gameController.versionDeletion.status !== 0 ? gameController.versionDeletion.message
+                        : status === 1 ? qsTr("正在处理版本…")
+                        : status === 2 ? (gameController.reextractOperation ? qsTr("重新解压已成功") : qsTr("路径替换成功"))
+                        : gameController.reextractOperation ? qsTr("重新解压失败")
+                        : gameController.extractionStatus === 3 ? qsTr("版本解压失败")
                         : gameController.pathResults.length > 0 ? qsTr("存在路径替换失败") : qsTr("选择版本失败")
-                    statusDetails: gameController.pathResults.length > 0
+                    statusDetails: gameController.versionDeletion.status !== 0 ? (gameController.versionDeletion.failureDetails || gameController.versionDeletion.message)
+                        : gameController.preparationFailure.length > 0 ? gameController.preparationFailure
+                        : gameController.pathResults.length > 0
                         ? qsTr("详细结果请查看“路径替换功能”。") : gameController.versionSelectionMessage
                 }
 
@@ -633,6 +713,107 @@ ApplicationWindow {
                 text: gameController.pathConfigurationMessage.split("\n")[0]
                 color: "#BA455A"
                 elide: Text.ElideRight
+            }
+
+            Rectangle {
+                id: preparationPanel
+                objectName: "versionPreparationProgress"
+                property bool deleting: gameController.versionDeletion.status !== 0
+                property int operationStatus: deleting ? gameController.versionDeletion.status : gameController.versionSelectionStatus
+                property var operationSteps: deleting ? gameController.versionDeletion.steps : gameController.preparationSteps
+                property bool running: operationStatus === 1
+                property bool failed: operationStatus === 3
+                property int elapsedSeconds: 0
+                Layout.fillWidth: true
+                Layout.leftMargin: 20
+                Layout.rightMargin: 20
+                Layout.bottomMargin: 8
+                Layout.preferredHeight: preparationColumn.implicitHeight + 20
+                visible: operationSteps.length > 0 && operationStatus !== 2
+                color: "#F5FAFA"
+                border.color: "#CEE6E5"
+                radius: 8
+                onRunningChanged: if (running) elapsedSeconds = 0
+
+                Timer {
+                    interval: 1000
+                    repeat: true
+                    running: preparationPanel.visible && preparationPanel.running
+                    onTriggered: preparationPanel.elapsedSeconds++
+                }
+
+                ColumnLayout {
+                    id: preparationColumn
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    spacing: 4
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 22
+                        AppLabel { text: preparationPanel.deleting ? qsTr("版本删除进度") : qsTr("版本处理进度"); font.bold: true }
+                        Item { Layout.fillWidth: true }
+                        AppLabel {
+                            text: preparationPanel.running ? qsTr("已用时 %1 秒").arg(preparationPanel.elapsedSeconds)
+                                : preparationPanel.operationStatus === 2 ? qsTr("已完成") : qsTr("处理失败")
+                            color: preparationPanel.failed ? "#BA455A" : "#52707B"
+                        }
+                    }
+
+                    Repeater {
+                        model: preparationPanel.failed ? [] : preparationPanel.operationSteps
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 26
+                            spacing: 12
+                            StatusIndicator {
+                                objectName: "preparationStep-" + modelData.phase
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 24
+                                status: modelData.status
+                                statusMessage: modelData.message
+                            }
+                            ProgressBar {
+                                Layout.preferredWidth: 180
+                                Layout.preferredHeight: 6
+                                visible: modelData.status === 1 && preparationPanel.running
+                                indeterminate: modelData.total <= 0
+                                from: 0
+                                to: Math.max(1, modelData.total)
+                                value: modelData.completed
+                            }
+                        }
+                    }
+
+                    ScrollView {
+                        id: preparationFailureScroll
+                        objectName: "preparationFailureScroll"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 180
+                        visible: preparationPanel.failed
+                        clip: true
+                        contentWidth: availableWidth
+                        AppTextArea {
+                            objectName: "preparationFailureDetails"
+                            width: preparationFailureScroll.availableWidth
+                            text: preparationPanel.deleting ? gameController.versionDeletion.failureDetails : gameController.preparationFailure
+                            textFormat: TextEdit.PlainText
+                            wrapMode: TextEdit.Wrap
+                            readOnly: true
+                            selectByMouse: true
+                            color: "#BA455A"
+                        }
+                    }
+
+                    AppLabel {
+                        objectName: "preparationFailureHint"
+                        Layout.fillWidth: true
+                        visible: preparationPanel.failed
+                        text: qsTr("点击上方“刷新版本”可关闭此区域。")
+                        color: "#BA455A"
+                        wrapMode: Text.Wrap
+                    }
+                }
             }
 
             Item {
@@ -719,8 +900,12 @@ ApplicationWindow {
             versionBox.currentIndex = gameController.versionIndex
         }
 
-        function onVersionClientStarted(message) {
-            resultDialog.showMessage(qsTr("版本启动成功"), message, 1)
+    }
+
+    Connections {
+        target: gameController.launchTools
+        function onNoticeRequested(title, message) {
+            resultDialog.showMessage(title, message, 1)
         }
     }
 
@@ -730,10 +915,34 @@ ApplicationWindow {
         parent: Overlay.overlay
     }
 
+    CustomMessageDialog {
+        id: deleteVersionConfirmation
+        objectName: "deleteVersionConfirmation"
+        property int targetVersionIndex: -1
+        property string targetDirectory: ""
+        parent: Overlay.overlay
+        confirmText: qsTr("确认删除")
+        cancelText: qsTr("取消")
+        closePolicy: Popup.CloseOnEscape
+        onConfirmed: {
+            close()
+            // 确认对象必须仍是弹窗打开时的版本，防止误删切换后的版本。
+            if (targetVersionIndex === gameController.versionIndex
+                    && targetDirectory === gameController.gameCenterDir
+                    && gameController.canDeleteVersion)
+                gameController.deleteVersion()
+        }
+    }
+
     SettingsPopup {
         id: settingsPopup
         parent: Overlay.overlay
         controller: gameController
+    }
+
+    BenefitsPopup {
+        id: benefitsPopup
+        parent: Overlay.overlay
     }
 
     onClosing: {

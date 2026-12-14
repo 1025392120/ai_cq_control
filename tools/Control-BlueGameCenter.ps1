@@ -8,6 +8,7 @@ param(
     [string]$ResultFile,
     [string]$ServerExePath,
     [string]$ServerLogDirectory,
+    [string]$ActivationConfigPath,
     [switch]$SkipServerVerification,
     [switch]$InspectOnly,
     [switch]$OpenOnly,
@@ -24,6 +25,8 @@ $result = [ordered]@{
     inspectOnly=[bool]$InspectOnly; gameCenterPath=$GameCenterPath; controllerPid=$null
     state='unknown'; serverVerified=$false; controllerExited=$false; verification='not_verified'
     serverExePath=$null; serverPid=$null; stage='validation'; message=''
+    activationDetected=$false; activationAttempts=0
+    gatewayActivationDetected=$false; gatewayActivationAttempts=0
     finishedAtUtc=$null; elapsedSeconds=0; resultFile=$ResultFile
 }
 function Convert-ResultJson {
@@ -164,6 +167,12 @@ public static class BlueWindowApi {
         if(SendMessageTimeout(h,0x000D,new IntPtr(b.Capacity),b,2,500,out r)==IntPtr.Zero) return "";
         return b.ToString();
     }
+    public static void SetText(IntPtr h, string text) {
+        IntPtr result;
+        if(SendMessageTimeout(h,0x000C,IntPtr.Zero,new StringBuilder(text),2,1000,out result)==IntPtr.Zero || result==IntPtr.Zero)
+            throw new InvalidOperationException("Cannot write the activation input.");
+        if(ReadText(h)!=text) throw new InvalidOperationException("Activation input readback did not match.");
+    }
     public static IntPtr[] Windows(int pid) {
         var a=new List<IntPtr>();
         EnumWindows(delegate(IntPtr h,IntPtr d) { uint p; GetWindowThreadProcessId(h,out p); if(p==(uint)pid) a.Add(h); return true; },IntPtr.Zero);
@@ -272,6 +281,147 @@ public static class BlueWindowApi {
         }
         return $false
     }
+    # 配置只影响出现激活框的启动；损坏配置不能阻断无需激活的版本。
+    $activationConfigurationError=$null
+    if ($Action -eq '1' -and -not $InspectOnly -and -not $OpenOnly -and $ActivationConfigPath) {
+        try {
+            if (-not [IO.File]::Exists($ActivationConfigPath)) {
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ActivationConfigPath)))
+                $defaults=[ordered]@{schemaVersion=1; activationCodes=@('XR9ZT-666Z8-JF3QR-RHKY5','RDY64-5XXM8-J7THW-MMVUT'); gatewayActivationCode='SFCZB-AAX3C-A8UN5-SHL63'}
+                $stream=[IO.File]::Open($ActivationConfigPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+                try {
+                    $bytes=[Text.Encoding]::UTF8.GetBytes(($defaults | ConvertTo-Json)+[Environment]::NewLine)
+                    $stream.Write($bytes,0,$bytes.Length)
+                } finally { $stream.Dispose() }
+            } else {
+                $saved=[IO.File]::ReadAllText($ActivationConfigPath,[Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($saved.schemaVersion -eq 1 -and $null -eq $saved.PSObject.Properties['gatewayActivationCode']) {
+                    # 只补充缺失字段，保留原来的 M2 激活码和用户扩展设置。
+                    $saved | Add-Member -NotePropertyName gatewayActivationCode -NotePropertyValue 'SFCZB-AAX3C-A8UN5-SHL63'
+                    $temporaryConfig=$ActivationConfigPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+                    try {
+                        [IO.File]::WriteAllText($temporaryConfig,($saved | ConvertTo-Json -Depth 10),[Text.UTF8Encoding]::new($false))
+                        [IO.File]::Replace($temporaryConfig,$ActivationConfigPath,[System.Management.Automation.Language.NullString]::Value)
+                    } finally { if ([IO.File]::Exists($temporaryConfig)) { [IO.File]::Delete($temporaryConfig) } }
+                }
+            }
+        } catch {
+            if (-not [IO.File]::Exists($ActivationConfigPath)) { $activationConfigurationError='Cannot prepare the activation configuration.' }
+        }
+    }
+    $activation=@{ Codes=$null; Attempts=0; SubmittedAt=$null; ProcessId=0 }
+    $gatewayActivations=@{}
+    $gatewayExePath=Join-Path ([IO.Path]::GetDirectoryName($target)) 'RunGate\RunGate.exe'
+    $gatewayExpectedCount=0
+    if ($Action -eq '1' -and -not $InspectOnly -and -not $OpenOnly -and -not $SkipServerVerification -and [IO.File]::Exists($gatewayExePath)) {
+        $gateSection=[regex]::Match($configText,'(?ims)^\[RunGate\][^\r\n]*\r?\n(?<body>.*?)(?=^\[|\z)')
+        if ($gateSection.Success -and $gateSection.Groups['body'].Value -notmatch '(?m)^GetStart[ \t]*=[ \t]*0[ \t]*\r?$') {
+            $gateCount=[regex]::Match($gateSection.Groups['body'].Value,'(?m)^Count[ \t]*=[ \t]*(\d+)[ \t]*\r?$')
+            if ($gateCount.Success) { $gatewayExpectedCount=[int]$gateCount.Groups[1].Value }
+        }
+    }
+    function Fail-Activation([string]$reason) {
+        $result.stage='activation'; $result.verification='activation_failed'
+        throw $reason
+    }
+    function Fail-GatewayActivation([string]$reason) {
+        $result.stage='gateway_activation'; $result.verification='gateway_activation_failed'
+        throw $reason
+    }
+    function Submit-Activation([IntPtr]$window,[string]$code) {
+        $children=@([BlueWindowApi]::Children($window) | Where-Object { [BlueWindowApi]::IsWindowVisible($_) -and [BlueWindowApi]::IsWindowEnabled($_) })
+        $inputs=@($children | Where-Object { [BlueWindowApi]::Class($_) -match '(?i)(^T?Edit$|\.EDIT\.)' })
+        $confirm=@($children | Where-Object { (Is-Button $_) -and (Normalize ([BlueWindowApi]::Text($_))) -match '^(OK|\u786e\u5b9a)$' })
+        if ($inputs.Count -ne 1 -or $confirm.Count -ne 1) { throw 'Activation input or confirmation button is ambiguous or unavailable.' }
+        [BlueWindowApi]::SetText($inputs[0],$code.Trim())
+        [BlueWindowApi]::Confirm($window,$confirm[0])
+    }
+    function Handle-GatewayActivation {
+        $pending=$false
+        $gateways=@(Find-ExactProcess $gatewayExePath)
+        foreach ($submittedId in @($gatewayActivations.Keys)) {
+            if ($submittedId -notin @($gateways | ForEach-Object { $_.Id })) {
+                Fail-GatewayActivation 'The matching gateway exited before startup completed.'
+            }
+        }
+        foreach ($gateway in $gateways) {
+            $prompts=@(foreach ($window in [BlueWindowApi]::Windows($gateway.Id)) {
+                if ([BlueWindowApi]::IsWindowVisible($window) -and
+                    (Normalize ([BlueWindowApi]::Text($window))) -eq [regex]::Unescape('\u6e38\u620f\u7f51\u5173') -and
+                    (Get-DialogText $window @([BlueWindowApi]::Children($window))) -match '\u8bf7\u8f93\u5165\u7a0b\u5e8f\u6fc0\u6d3b\u7801') { $window }
+            })
+            if ($prompts.Count -gt 1) { Fail-GatewayActivation 'Multiple activation dialogs belong to the same gateway.' }
+            if ($prompts.Count -eq 0) { continue }
+            $pending=$true; $result.gatewayActivationDetected=$true
+            if ($gatewayActivations.ContainsKey($gateway.Id)) {
+                if ($gatewayActivations[$gateway.Id].Elapsed.TotalSeconds -ge 3) {
+                    Fail-GatewayActivation 'The configured gateway activation code was submitted, but its dialog is still open.'
+                }
+                continue
+            }
+            if (-not [BlueWindowApi]::IsWindowEnabled($prompts[0])) { continue }
+            try {
+                if ($activationConfigurationError -or -not $ActivationConfigPath) { throw 'Configuration unavailable.' }
+                $configuration=[IO.File]::ReadAllText($ActivationConfigPath,[Text.Encoding]::UTF8) | ConvertFrom-Json
+                $code=$configuration.gatewayActivationCode
+                if ($configuration.schemaVersion -ne 1 -or $code -isnot [string] -or
+                    [string]::IsNullOrWhiteSpace($code) -or $code -match '[\r\n]' -or $code.Length -gt 256) { throw 'Invalid gateway activation configuration.' }
+                Submit-Activation $prompts[0] $code
+            } catch { Fail-GatewayActivation 'Cannot submit gatewayActivationCode; check server_activation.json and the gateway activation dialog.' }
+            $gatewayActivations[$gateway.Id]=[Diagnostics.Stopwatch]::StartNew()
+            ++$result.gatewayActivationAttempts
+            [Console]::Error.WriteLine("Gateway activation submitted to the matching RunGate PID=$($gateway.Id).")
+        }
+        return $pending
+    }
+    function Handle-EngineActivation {
+        $engines=@(Find-ExactProcess $ServerExePath)
+        if ($engines.Count -gt 1) { throw 'Multiple matching engine processes found.' }
+        if ($activation.Attempts -gt 0 -and ($engines.Count -ne 1 -or $engines[0].Id -ne $activation.ProcessId)) {
+            Fail-Activation 'The engine exited or changed before activation completed.'
+        }
+        if ($engines.Count -eq 0) { return $false }
+        $prompts=@(foreach ($window in [BlueWindowApi]::Windows($engines[0].Id)) {
+            if ([BlueWindowApi]::IsWindowVisible($window) -and
+                (Normalize ([BlueWindowApi]::Text($window))) -eq [regex]::Unescape('\u7a0b\u5e8f\u6fc0\u6d3b\u7801')) {
+                $window
+            }
+        })
+        if ($prompts.Count -gt 1) { Fail-Activation 'Multiple activation dialogs found; refusing ambiguous input.' }
+        if ($prompts.Count -eq 0) { return $false }
+        $result.activationDetected=$true
+        if (-not [BlueWindowApi]::IsWindowEnabled($prompts[0])) {
+            if ($activation.SubmittedAt -and $activation.SubmittedAt.Elapsed.TotalSeconds -ge 10) {
+                Fail-Activation 'The activation dialog is blocked by another engine dialog; check the engine prompt.'
+            }
+            return $true
+        }
+        if ($activation.SubmittedAt -and $activation.SubmittedAt.Elapsed.TotalSeconds -lt 3) { return $true }
+        if ($activation.Attempts -ge 2) { Fail-Activation 'Both configured activation codes were tried, but the activation dialog is still open.' }
+        if ($null -eq $activation.Codes) {
+            if ($activationConfigurationError) { Fail-Activation $activationConfigurationError }
+            try {
+                if (-not $ActivationConfigPath) { throw 'Missing configuration path.' }
+                $configuration=[IO.File]::ReadAllText($ActivationConfigPath,[Text.Encoding]::UTF8) | ConvertFrom-Json
+                $codes=@($configuration.activationCodes)
+                if ($configuration.schemaVersion -ne 1 -or $codes.Count -ne 2) { throw 'Invalid configuration schema.' }
+                foreach ($code in $codes) {
+                    if ($code -isnot [string] -or [string]::IsNullOrWhiteSpace($code) -or $code -match '[\r\n]' -or $code.Length -gt 256) {
+                        throw 'Invalid activation code.'
+                    }
+                }
+                $activation.Codes=$codes
+            } catch { Fail-Activation 'Cannot read two activation codes from server_activation.json; check its JSON format and activationCodes.' }
+        }
+        try {
+            Submit-Activation $prompts[0] $activation.Codes[$activation.Attempts]
+        } catch { Fail-Activation 'Cannot submit the activation code; check the engine window and process permissions.' }
+        ++$activation.Attempts; $result.activationAttempts=$activation.Attempts
+        $activation.ProcessId=$engines[0].Id
+        $activation.SubmittedAt=[Diagnostics.Stopwatch]::StartNew()
+        [Console]::Error.WriteLine("Activation dialog detected; submitted configured code #$($activation.Attempts) to the matching engine.")
+        return $true
+    }
     $startName = Normalize $StartButtonText
     $stopName = Normalize $StopButtonText
     if (-not $startName -or -not $stopName -or $startName -eq $stopName) { throw 'Start/stop captions must be distinct and nonempty.' }
@@ -334,12 +484,18 @@ public static class BlueWindowApi {
     $closePrompt = [IntPtr]::Zero
     $desired = if ($Action -eq '1') { 'running' } else { 'stopped' }
     $question = if ($Action -eq '1') { '\u662f\u5426\u786e\u8ba4\u542f\u52a8\u6e38\u620f\u670d\u52a1\u5668' } else { '\u662f\u5426\u786e\u8ba4\u505c\u6b62\u6e38\u620f\u670d\u52a1\u5668' }
-    $readyPid=0; $stableClock=$null; $lastReason='Waiting for the controller UI.'
+    $readyPid=0; $stableClock=$null; $gatewayStableClock=$null; $gatewayPids=''; $lastReason='Waiting for the controller UI.'
     $controlsSeen=$false
     [Console]::Error.WriteLine("Controller PID=$($controller.Id); requested state=$desired; EXE=$target")
     while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         $controller.Refresh()
         if ($controller.HasExited) { throw 'Controller exited before its requested operation completed.' }
+        $activationPending=$false
+        if ($Action -eq '1' -and -not $InspectOnly -and -not $OpenOnly -and -not $SkipServerVerification) {
+            # 同一轮先处理网关；网关弹窗未消失时不能向 M2 提交激活码。
+            $activationPending=Handle-GatewayActivation
+            if (-not $activationPending) { $activationPending=Handle-EngineActivation }
+        }
         $buttons = @()
         foreach ($window in [BlueWindowApi]::Windows($controller.Id)) {
             $children = @([BlueWindowApi]::Children($window))
@@ -407,10 +563,20 @@ public static class BlueWindowApi {
                 }
                 if ($Action -eq '1' -and $servers.Count -eq 1) {
                     $result.serverPid=$servers[0].Id
-                    if ($readyPid -ne $servers[0].Id -and (Test-EngineReady $servers[0])) {
+                    $gateways=@(Find-ExactProcess $gatewayExePath)
+                    $currentGatewayPids=(@($gateways | ForEach-Object { $_.Id } | Sort-Object) -join ',')
+                    if ($activationPending -or $currentGatewayPids -ne $gatewayPids) { $gatewayStableClock=$null }
+                    $gatewayPids=$currentGatewayPids
+                    if (-not $activationPending -and $gateways.Count -ge $gatewayExpectedCount -and $null -eq $gatewayStableClock) {
+                        $gatewayStableClock=[Diagnostics.Stopwatch]::StartNew()
+                    }
+                    $gatewaysReady=($gatewayExpectedCount -eq 0 -and -not $result.gatewayActivationDetected) -or
+                        ($gateways.Count -ge [math]::Max($gatewayExpectedCount,$gatewayActivations.Count) -and
+                         $null -ne $gatewayStableClock -and $gatewayStableClock.Elapsed.TotalSeconds -ge 2)
+                    if (-not $activationPending -and $readyPid -ne $servers[0].Id -and (Test-EngineReady $servers[0])) {
                         $readyPid=$servers[0].Id; $stableClock=[Diagnostics.Stopwatch]::StartNew()
                     }
-                    if ($readyPid -eq $servers[0].Id -and $stableClock.Elapsed.TotalSeconds -ge 2) {
+                    if (-not $activationPending -and $gatewaysReady -and $readyPid -eq $servers[0].Id -and $stableClock.Elapsed.TotalSeconds -ge 2) {
                         $result.serverVerified=$true; $result.verification='m2_initialized'
                         Finish-Result 0 'Game server started; engine initialization was observed and the process remained alive for two seconds.'
                     }
@@ -430,6 +596,8 @@ public static class BlueWindowApi {
         Start-Sleep -Milliseconds 250
     }
     $exitCode = 4
+    if ($result.gatewayActivationDetected) { Fail-GatewayActivation 'Startup did not complete after the gateway activation dialog was detected.' }
+    if ($result.activationDetected) { Fail-Activation 'Engine initialization did not complete after the activation dialog was detected.' }
     throw ('Timeout: '+$lastReason+' Check controller dialogs, permissions and engine logs.')
 } catch {
     [Console]::Error.WriteLine('ERROR: '+$_.Exception.Message)

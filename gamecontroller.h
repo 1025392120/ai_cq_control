@@ -2,12 +2,14 @@
 
 #include "ClientLauncher.h"
 #include "GameCenterConfigurator.h"
+#include "LaunchToolsManager.h"
 #include "PatchManager.h"
 #include "PathReplacement.h"
 #include "ProcessLauncher.h"
 #include "RemoteLauncherManager.h"
 #include "ServerManager.h"
 #include "VersionRegistry.h"
+#include "VersionDeletionManager.h"
 
 #include <QFutureWatcher>
 #include <QObject>
@@ -27,10 +29,17 @@ class GameController : public QObject {
     Q_PROPERTY(QString versionMessage READ versionMessage NOTIFY versionsChanged)
     Q_PROPERTY(int extractionStatus READ extractionStatus NOTIFY extractionChanged)
     Q_PROPERTY(QString extractionMessage READ extractionMessage NOTIFY extractionChanged)
+    Q_PROPERTY(QVariantList preparationSteps READ preparationSteps NOTIFY preparationProgressChanged)
+    Q_PROPERTY(QString preparationFailure READ preparationFailure NOTIFY versionSelectionChanged)
+    Q_PROPERTY(bool reextractOperation READ reextractOperation NOTIFY versionSelectionChanged)
     Q_PROPERTY(int versionSelectionStatus READ versionSelectionStatus NOTIFY versionSelectionChanged)
     Q_PROPERTY(QString versionSelectionMessage READ versionSelectionMessage NOTIFY versionSelectionChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(bool canReextractVersion READ canReextractVersion NOTIFY reextractAvailabilityChanged)
+    Q_PROPERTY(bool canDeleteVersion READ canDeleteVersion NOTIFY deleteAvailabilityChanged)
+    Q_PROPERTY(QObject *versionDeletion READ versionDeletion CONSTANT)
     Q_PROPERTY(QObject *gameCenterConfiguration READ gameCenterConfiguration CONSTANT)
+    Q_PROPERTY(QObject *launchTools READ launchTools CONSTANT)
     Q_PROPERTY(bool autoConfigureGameCenter READ autoConfigureGameCenter WRITE setAutoConfigureGameCenter NOTIFY autoConfigureGameCenterChanged)
     Q_PROPERTY(QVariantList navigationPages READ navigationPages CONSTANT)
     Q_PROPERTY(QStringList visibleNavigationPages READ visibleNavigationPages NOTIFY visibleNavigationPagesChanged)
@@ -89,15 +98,22 @@ public:
     QString versionMessage() const { return m_versionMessage; }
     int extractionStatus() const { return m_extractionStatus; }
     QString extractionMessage() const { return m_extractionMessage; }
+    QVariantList preparationSteps() const { return m_preparationSteps; }
+    QString preparationFailure() const { return m_preparationFailure; }
+    bool reextractOperation() const { return m_reextractOperation; }
     int versionSelectionStatus() const { return m_versionSelection.status; }
     QString versionSelectionMessage() const { return m_versionSelection.message; }
-    bool busy() const { return m_busy || m_gameCenterConfiguration.busy(); }
+    bool busy() const { return m_busy || m_gameCenterConfiguration.busy() || m_launchTools.busy() || m_versionDeletion.busy(); }
+    bool canDeleteVersion() const;
+    QObject *versionDeletion() { return &m_versionDeletion; }
+    bool canReextractVersion() const;
     QObject *gameCenterConfiguration() { return &m_gameCenterConfiguration; }
+    QObject *launchTools() { return &m_launchTools; }
     bool autoConfigureGameCenter() const { return m_autoConfigureGameCenter; }
     void setAutoConfigureGameCenter(bool enabled);
     QVariantList navigationPages() const;
     QStringList visibleNavigationPages() const { return m_visibleNavigationPages; }
-    bool fileOperation() const { return m_fileOperation; }
+    bool fileOperation() const { return m_fileOperation || m_launchTools.busy(); }
     bool patchRunning() const { return m_patchRunning; }
     int startStatus() const { return m_serverStart.status; }
     int stopStatus() const { return m_serverStop.status; }
@@ -140,11 +156,15 @@ public:
     Q_INVOKABLE void reloadVersions();
     Q_INVOKABLE void setNavigationPageVisible(const QString &id, bool visible);
     Q_INVOKABLE void selectVersion(int index);
+    Q_INVOKABLE void reextractVersion();
+    Q_INVOKABLE void deleteVersion();
     Q_INVOKABLE void startGameCenter();
     Q_INVOKABLE void testGameCenterConfiguration();
     Q_INVOKABLE void stopGameCenter();
     Q_INVOKABLE void startPServer();
     Q_INVOKABLE void startClient();
+    Q_INVOKABLE void toggleItemFilter();
+    Q_INVOKABLE void toggleMonsterFilter();
     Q_INVOKABLE void stopClient();
     Q_INVOKABLE void startPatchedClient();
     Q_INVOKABLE void startVersionClient();
@@ -160,9 +180,12 @@ signals:
     void visibleNavigationPagesChanged();
     void versionsChanged();
     void extractionChanged();
+    void preparationProgressChanged();
     void versionSelectionChanged();
     void selectionChanged();
     void busyChanged();
+    void reextractAvailabilityChanged();
+    void deleteAvailabilityChanged();
     void launchChanged();
     void patchChanged();
     void pathReportChanged();
@@ -179,11 +202,15 @@ private:
     const VersionInfo *version() const;
     const VersionInfo *requireVersion(const QString &category, const QString &operation);
     void resetLaunchStatus();
+    void initializeVersionDeletion();
     void loadNavigationSettings();
     void refreshPathInspection();
     void updatePathReport(const PathReplacementResult &result);
     void applyVersionSelection(const QString &id);
     void finishVersionSelection(bool success, const QString &message);
+    VersionRegistry::Progress preparationProgressCallback();
+    void updatePreparationProgress(const QString &phase, const QString &message, int status,
+                                   qint64 completed = 0, qint64 total = 0);
     void beginPathReplacement(const VersionInfo &selected);
     void setBusy(bool busy, bool fileOperation = false);
     void runServer(bool start);
@@ -201,7 +228,9 @@ private:
                             const QString &standardOutput, const QString &standardError, bool skipped = false);
 
     QString m_appDir;
+    LaunchToolsManager m_launchTools;
     VersionRegistry m_registry;
+    VersionDeletionManager m_versionDeletion;
     ProcessLauncher m_process;
     ServerManager m_server;
     GameCenterConfigurator m_gameCenterConfiguration;
@@ -219,6 +248,10 @@ private:
     QString m_versionMessage;
     int m_extractionStatus = 0;
     QString m_extractionMessage;
+    QVariantList m_preparationSteps;
+    QString m_preparationFailure;
+    QString m_preparationPhase;
+    bool m_reextractOperation = false;
     State m_versionSelection;
     bool m_selectingVersion = false;
     PatchStatus m_patchState;

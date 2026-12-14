@@ -1,5 +1,5 @@
 #requires -Version 5.1
-param([string]$IntegrationExecutable, [string]$ConfigurationScript, [Alias('Modes')][string[]]$RequestedModes)
+param([string]$IntegrationExecutable, [string]$ConfigurationScript, [Alias('Modes')][string[]]$RequestedModes, [switch]$ActivationOnly)
 $ErrorActionPreference = 'Stop'
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('AutoPy-config-fixture-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $testRoot
@@ -8,6 +8,127 @@ if ($ConfigurationScript) { $scriptPath = $ConfigurationScript }
 $binary = Join-Path $testRoot 'GameCenter.exe'
 Add-Type -Path (Join-Path $PSScriptRoot 'GameCenterConfigurationFixture.cs') -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputAssembly $binary -OutputType WindowsApplication
 $failures = 0
+if ($ActivationOnly) {
+    $controlScript=Join-Path $PSScriptRoot '..\tools\Control-BlueGameCenter.ps1'
+    $cases=@('default','first','second','failed','invalid','no-prompt','unrelated')
+    $cases += @('gateway-only','gateway-first','gateway-simultaneous','gateway-late','gateway-m2-second',
+        'gateway-failed','gateway-invalid','gateway-default','gateway-no-prompt')
+    if ($IntegrationExecutable) { $cases += @('wrapper-success','wrapper-failed','wrapper-gateway-success','wrapper-gateway-failed') }
+    if ($RequestedModes) { $cases=@($cases | Where-Object { $_ -in ($RequestedModes -split ',') }) }
+    foreach ($case in $cases) {
+        $caseRoot=Join-Path $testRoot ($case+' space [literal]')
+        $serverRoot=Join-Path $caseRoot 'MirServer'
+        $engineRoot=Join-Path $serverRoot 'Mir200'
+        [void][IO.Directory]::CreateDirectory($engineRoot)
+        [void][IO.Directory]::CreateDirectory((Join-Path $caseRoot 'cqbb'))
+        $controllerExe=Join-Path $serverRoot 'GameCenter.exe'
+        Copy-Item -LiteralPath $binary -Destination $controllerExe
+        Copy-Item -LiteralPath $binary -Destination (Join-Path $engineRoot 'M2Server.exe')
+        [IO.File]::WriteAllText((Join-Path $serverRoot 'Config.ini'),"[GameConf]`r`nGameDirectory=$serverRoot\`r`n",[Text.Encoding]::ASCII)
+        $mode=switch ($case) {
+            'no-prompt' { 'success' }
+            'unrelated' { 'activation-unrelated' }
+            'failed' { 'activation-failed' }
+            'wrapper-failed' { 'activation-failed' }
+            'wrapper-gateway-success' { 'gateway-only' }
+            'wrapper-gateway-failed' { 'gateway-failed' }
+            'gateway-default' { 'gateway-only' }
+            { $_.StartsWith('gateway-') } { $_ }
+            default { 'activation-first' }
+        }
+        $gatewayCase=$mode.StartsWith('gateway-')
+        if ($gatewayCase) {
+            [void][IO.Directory]::CreateDirectory((Join-Path $serverRoot 'RunGate'))
+            Copy-Item -LiteralPath $binary -Destination (Join-Path $serverRoot 'RunGate\RunGate.exe')
+            [IO.File]::AppendAllText((Join-Path $serverRoot 'Config.ini'),"[RunGate]`r`nCount=1`r`n")
+            $gatewayCode=if ($case -eq 'gateway-default') { 'SFCZB-AAX3C-A8UN5-SHL63' } else { 'custom-gateway' }
+            [IO.File]::WriteAllText((Join-Path $serverRoot 'accepted-gateway-code.txt'),$gatewayCode)
+        }
+        [IO.File]::WriteAllText((Join-Path $serverRoot 'fixture-mode.txt'),$mode)
+        $accepted=if ($case -eq 'default') { 'XR9ZT-666Z8-JF3QR-RHKY5' } elseif ($case -in @('second','gateway-m2-second')) { 'custom-second' } else { 'custom-first' }
+        [IO.File]::WriteAllText((Join-Path $serverRoot 'accepted-code.txt'),$accepted)
+        $configuration=Join-Path $caseRoot 'cqbb\server_activation.json'
+        if ($case -in @('invalid','no-prompt')) { [IO.File]::WriteAllText($configuration,'{invalid JSON') }
+        elseif ($case -ne 'default') {
+            $settings=@{schemaVersion=1;activationCodes=@('custom-first','custom-second'); preserveSetting='retained'}
+            if ($gatewayCase -and $case -ne 'gateway-default') { $settings.gatewayActivationCode=if ($case -eq 'gateway-invalid') { '' } else { 'custom-gateway' } }
+            [IO.File]::WriteAllText($configuration,($settings | ConvertTo-Json))
+        }
+        $decoy=$null
+        $gatewayDecoy=$null
+        try {
+            if ($case -eq 'no-prompt') {
+                $otherRoot=Join-Path $caseRoot 'OtherVersion\MirServer'
+                [void][IO.Directory]::CreateDirectory((Join-Path $otherRoot 'Mir200'))
+                Copy-Item -LiteralPath $binary -Destination (Join-Path $otherRoot 'Mir200\M2Server.exe')
+                [IO.File]::WriteAllText((Join-Path $otherRoot 'fixture-mode.txt'),'activation-first')
+                [IO.File]::WriteAllText((Join-Path $otherRoot 'accepted-code.txt'),'custom-first')
+                $decoyInfo=New-Object Diagnostics.ProcessStartInfo
+                $decoyInfo.FileName=Join-Path $otherRoot 'Mir200\M2Server.exe'
+                $decoy=[Diagnostics.Process]::Start($decoyInfo)
+                [void][IO.Directory]::CreateDirectory((Join-Path $otherRoot 'RunGate'))
+                Copy-Item -LiteralPath $binary -Destination (Join-Path $otherRoot 'RunGate\RunGate.exe')
+                [IO.File]::WriteAllText((Join-Path $otherRoot 'accepted-gateway-code.txt'),'custom-gateway')
+                $gatewayInfo=New-Object Diagnostics.ProcessStartInfo
+                $gatewayInfo.FileName=Join-Path $otherRoot 'RunGate\RunGate.exe'
+                $gatewayDecoy=[Diagnostics.Process]::Start($gatewayInfo)
+            }
+            $expected=$case -in @('default','first','second','no-prompt','wrapper-success','wrapper-gateway-success') -or
+                ($gatewayCase -and $case -notin @('gateway-failed','gateway-invalid','wrapper-gateway-failed'))
+            if ($case.StartsWith('wrapper-')) {
+                $runner=Join-Path $caseRoot 'AutoPyIntegration.exe'
+                Copy-Item -LiteralPath $IntegrationExecutable -Destination $runner
+                $output=& $runner --activation-wrapper $controllerExe ([int]$expected)
+                $ok=$LASTEXITCODE -eq 0
+                Write-Output ("activation {0}: {1}" -f $case,$ok)
+            } else {
+                $output=& powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $controlScript -GameCenterPath $controllerExe -Action 1 -ActivationConfigPath $configuration -TimeoutSeconds 18
+                $exitCode=$LASTEXITCODE
+                $result=$output | ConvertFrom-Json
+                $expectedAttempts=switch ($case) {
+                    'default' {1}; 'first' {1}; 'second' {2}; 'failed' {2}
+                    'gateway-first' {1}; 'gateway-simultaneous' {1}; 'gateway-late' {1}; 'gateway-m2-second' {2}; default {0}
+                }
+                $ok=$result.success -eq $expected -and (($exitCode -eq 0) -eq $expected) -and $result.activationAttempts -eq $expectedAttempts
+                $expectedGatewayAttempts=if ($gatewayCase -and $case -notin @('gateway-invalid','gateway-no-prompt')) {1} else {0}
+                $ok=$ok -and $result.gatewayActivationAttempts -eq $expectedGatewayAttempts
+                if ($case -in @('gateway-failed','gateway-invalid')) { $ok=$ok -and $result.verification -eq 'gateway_activation_failed' }
+                if ($case -in @('gateway-first','gateway-simultaneous','gateway-m2-second','gateway-late')) {
+                    $order=[IO.File]::ReadAllLines((Join-Path $serverRoot 'activation-order.txt'))
+                    $first=if ($case -eq 'gateway-late') {'engine'} else {'gateway'}
+                    $ok=$ok -and $order[0] -eq $first -and $order.Count -eq (1+$expectedAttempts)
+                }
+                if ($case -eq 'gateway-default') {
+                    $saved=[IO.File]::ReadAllText($configuration) | ConvertFrom-Json
+                    $ok=$ok -and $saved.gatewayActivationCode -eq 'SFCZB-AAX3C-A8UN5-SHL63' -and
+                        $saved.activationCodes[0] -eq 'custom-first' -and $saved.activationCodes[1] -eq 'custom-second' -and $saved.preserveSetting -eq 'retained'
+                }
+                if ($case -in @('failed','invalid')) { $ok=$ok -and $result.verification -eq 'activation_failed' }
+                if ($case -in @('no-prompt','unrelated')) { $ok=$ok -and -not $result.activationDetected }
+                if ($decoy) { $ok=$ok -and -not $decoy.HasExited -and -not [IO.File]::Exists((Join-Path $otherRoot 'activation-trace.txt')) }
+                if ($gatewayDecoy) { $ok=$ok -and -not $gatewayDecoy.HasExited -and -not [IO.File]::Exists((Join-Path $otherRoot 'activation-order.txt')) }
+                if ($case -eq 'default') {
+                    $created=[IO.File]::ReadAllText($configuration) | ConvertFrom-Json
+                    $ok=$ok -and $created.activationCodes[0] -eq 'XR9ZT-666Z8-JF3QR-RHKY5' -and $created.activationCodes[1] -eq 'RDY64-5XXM8-J7THW-MMVUT'
+                }
+                Write-Output ("activation {0}: {1}; exit={2}; attempts={3}; gatewayAttempts={4}; verification={5}" -f $case,$ok,$exitCode,$result.activationAttempts,$result.gatewayActivationAttempts,$result.verification)
+            }
+            if (-not $ok) { ++$failures }
+        } finally {
+            # 只回收当前用例目录内的替身进程，保留真实服务端及其他版本。
+            foreach ($name in @('GameCenter','M2Server','RunGate')) {
+                foreach ($process in [Diagnostics.Process]::GetProcessesByName($name)) {
+                    if ($process.HasExited) { continue }
+                    if ($process.MainModule.FileName.StartsWith($caseRoot+'\',[StringComparison]::OrdinalIgnoreCase)) {
+                        $process.Kill(); $process.WaitForExit()
+                    }
+                }
+            }
+        }
+    }
+    Write-Output ('Fixture artifacts: '+$testRoot)
+    exit ([int]($failures -gt 0))
+}
 $modes = @('success', 'generic-title', 'resume', 'overlapping-pages', 'persistent-overlap', 'history-text', 'wrong-step', 'disabled', 'save-error', 'wrong-dialog', 'missing-final', 'blocked')
 if ($RequestedModes) { $modes = $RequestedModes }
 if ($IntegrationExecutable) { $modes += 'cpp-wrapper' }
