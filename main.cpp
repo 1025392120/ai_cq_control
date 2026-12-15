@@ -26,6 +26,10 @@ int main(int argc, char **argv) {
 #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
     QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QCoreApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
+#ifdef Q_OS_WIN
+    // 避免游戏切换显示模式后桌面 OpenGL 驱动阻塞交换缓冲，保留 QML 的着色器和粒子效果。
+    QCoreApplication::setAttribute(Qt::AA_UseOpenGLES);
+#endif
 #endif
     QGuiApplication app(argc, argv);
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/autopy.png")));

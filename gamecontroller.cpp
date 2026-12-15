@@ -12,7 +12,7 @@
 GameController::GameController(QObject *parent)
     : QObject(parent), m_appDir(QCoreApplication::applicationDirPath()), m_launchTools(m_appDir), m_registry(m_appDir), m_versionDeletion(m_appDir),
       m_server(m_process), m_gameCenterConfiguration(m_appDir),
-      m_remoteLauncher(m_process), m_clientLauncher(m_process),
+      m_remoteLauncher(m_process), m_clientLauncher(m_process), m_versionSwitch(m_server, m_remoteLauncher),
       m_patch(m_appDir, m_registry.clientDir())
 {
     initializeVersionDeletion();
@@ -571,7 +571,8 @@ void GameController::finishLaunch(State &state, const QString &category, const Q
     const OperationLogger log(m_appDir, category, name);
     log.write(result.success ? QStringLiteral("成功") : QStringLiteral("失败"), action + QLatin1Char('\n') + result.message);
     const QString heading = action + (result.success ? QStringLiteral("成功") : QStringLiteral("失败"));
-    const QString summary = category == QStringLiteral("version_client") && action == QStringLiteral("启动客户端")
+    const QString summary = (category == QStringLiteral("version_client") && action == QStringLiteral("启动客户端"))
+        || (category == QStringLiteral("server") && !result.success)
         ? heading + QStringLiteral("：") + result.message : heading + QStringLiteral("  ·  ") + log.path();
     launchUpdate(state, result.success ? 2 : 3, summary);
     setBusy(false);
@@ -636,12 +637,8 @@ void GameController::runServer(bool start)
         else
             m_gameCenterConfiguration.skip();
         const VersionInfo copy = *selected;
-        const QString appDir = m_appDir;
         setBusy(true, true);
-        launchUpdate(m_serverStart, 1, QStringLiteral("正在检查并修正所选版本的服务端路径…"));
-        m_serverPreparationWatcher.setFuture(QtConcurrent::run([appDir, copy]() {
-            return PathReplacement::run(appDir, copy);
-        }));
+        beginServerVersionSwitch(copy);
         return;
     }
     runConfiguredServer(false);
@@ -731,6 +728,13 @@ void GameController::startClient()
         return;
     }
     const VersionInfo copy = *selected;
+    setBusy(true, true);
+    beginClientVersionSwitch(copy);
+}
+
+void GameController::launchSelectedClient(const VersionInfo &copy)
+{
+    const QString category = QStringLiteral("version_client");
     const QString base = m_registry.clientDir();
     const QString appDir = m_appDir;
     const QString path = VersionClientLauncher::directory(copy);

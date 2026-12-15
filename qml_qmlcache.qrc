@@ -1,15 +1,38 @@
 <?xml version="1.0"?>
 <RCC>
     <qresource prefix="/">
+        <file alias="AppButton.qml">AppButton.qml</file>
+        <file alias="AttentionButton.qml">AttentionButton.qml</file>
+        <file alias="ButtonParticles.qml">ButtonParticles.qml</file>
+        <file alias="icons/particle-star.svg">icons/particle-star.svg</file>
+        <file alias="icons/operation-steps.svg">icons/operation-steps.svg</file>
+        <file alias="AppField.qml">AppField.qml</file>
+        <file alias="AppLabel.qml">AppLabel.qml</file>
+        <file alias="AppTextArea.qml">AppTextArea.qml</file>
+        <file alias="AppComboBox.qml">AppComboBox.qml</file>
         <file alias="main.qml">main.qml</file>
         <file alias="GameStartPage.qml">GameStartPage.qml</file>
-        <file alias="VersionClientPage.qml">VersionClientPage.qml</file>
         <file alias="PatchManagementPage.qml">PatchManagementPage.qml</file>
         <file alias="PathReplacementPage.qml">PathReplacementPage.qml</file>
         <file alias="DummyConfigPage.qml">DummyConfigPage.qml</file>
         <file alias="CustomMessageDialog.qml">CustomMessageDialog.qml</file>
         <file alias="config/combined_versions.json">config/combined_versions.json</file>
         <file alias="StatusIndicator.qml">StatusIndicator.qml</file>
+        <file alias="ServerIdInstallPage.qml">ServerIdInstallPage.qml</file>
+        <file alias="SettingsPopup.qml">SettingsPopup.qml</file>
+        <file alias="UsageGuidePopup.qml">UsageGuidePopup.qml</file>
+        <file alias="UsageGuideDemo.qml">UsageGuideDemo.qml</file>
+        <file alias="UsageGuideOverlay.qml">UsageGuideOverlay.qml</file>
+        <file alias="UsageGuideBoard.qml">UsageGuideBoard.qml</file>
+        <file alias="GuideFocusFrame.qml">GuideFocusFrame.qml</file>
+        <file alias="GuideAttentionArrow.qml">GuideAttentionArrow.qml</file>
+        <file alias="BenefitsPopup.qml">BenefitsPopup.qml</file>
+        <file alias="icons/red-envelope.svg">icons/red-envelope.svg</file>
+        <file alias="images/benefits-group.png">images/benefits-group.png</file>
+        <file alias="icons/settings.svg">icons/settings.svg</file>
+        <file alias="icons/autopy.png">icons/autopy.png</file>
         <file alias="scripts/Control-BlueGameCenter.ps1">tools/Control-BlueGameCenter.ps1</file>
+        <file alias="scripts/Configure-BlueGameCenter.ps1">tools/Configure-BlueGameCenter.ps1</file>
+        <file alias="scripts/Invoke-ServerIdCommand.ps1">tools/Invoke-ServerIdCommand.ps1</file>
     </qresource>
 </RCC>

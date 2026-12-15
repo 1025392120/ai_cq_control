@@ -30,6 +30,14 @@ ApplicationWindow {
     // ==========================================
 
     property int currentPage: 0
+    property int guidePreviousPage: 0
+
+    function positionGuideTarget() {
+        if (gameController.usageGuide.active)
+            Qt.callLater(function() { gameStartPage.revealGuideTarget(gameController.usageGuide.stepIndex) })
+    }
+    onWidthChanged: positionGuideTarget()
+    onHeightChanged: positionGuideTarget()
     readonly property var visibleNavigationItems: {
         var pages = gameController.navigationPages
         var visible = gameController.visibleNavigationPages
@@ -61,7 +69,10 @@ ApplicationWindow {
     }
 
     onVisibleNavigationItemsChanged: ensureVisiblePage()
-    Component.onCompleted: ensureVisiblePage()
+    Component.onCompleted: {
+        ensureVisiblePage()
+        gameController.usageGuide.beginOnLaunch()
+    }
 
     readonly property color mainBackgroundColor: "#F2F7F9"
     readonly property color mainBorderColor: "#D5E4E9"
@@ -72,9 +83,8 @@ ApplicationWindow {
     readonly property bool isMaximized:
         root.visibility === Window.Maximized
 
-    // 标题栏高度：窗口总高度 5%
-    readonly property real titleBarHeight:root.height*0.05
-        // 46
+    // 标题栏保留按钮的可点击高度，小窗口下仍能显示图标、文字与粒子。
+    readonly property real titleBarHeight: Math.max(40, root.height * 0.05)
 
     // 导航栏高度：窗口总高度 10%
     readonly property real navigationHeight:root.height*0.08
@@ -237,7 +247,13 @@ ApplicationWindow {
                 // 标题文字
                 // ==================================
                 Text {
-                    anchors.centerIn: parent
+                    anchors.left: parent.left
+                    anchors.leftMargin: 48
+                    anchors.right: windowButtonRow.left
+                    anchors.rightMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    horizontalAlignment: Text.AlignHCenter
+                    elide: Text.ElideRight
 
                     text: qsTr("小哥版本助手")
 
@@ -273,69 +289,49 @@ ApplicationWindow {
 
                     spacing: 0
 
-                    Button {
-                        id: benefitsButton
-                        objectName: "benefitsButton"
-                        width: Math.max(68, root.windowButtonWidth)
+                    AttentionButton {
+                        id: operationStepsButton
+                        objectName: "operationStepsButton"
+                        width: 116
                         height: titleBar.height
-                        Accessible.name: qsTr("福利")
-                        hoverEnabled: true
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("福利")
-                        onClicked: benefitsPopup.open()
-                        contentItem: Item {
-                            Row {
-                                anchors.centerIn: parent
-                                spacing: 6
-                                Image {
-                                    width: Math.max(18, Math.min(26, titleBar.height * 0.65))
-                                    height: width
-                                    source: "qrc:/icons/red-envelope.svg"
-                                    sourceSize.width: width
-                                    sourceSize.height: height
-                                    fillMode: Image.PreserveAspectFit
-                                }
-                                Text {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: qsTr("福利")
-                                    color: "#FFFFFF"
-                                    font.family: "Microsoft YaHei UI"
-                                    font.pixelSize: 13
-                                }
-                            }
-                        }
-                        background: Rectangle {
-                            color: benefitsButton.hovered ? "#33000000" : "transparent"
-                        }
+                        text: qsTr("操作步骤")
+                        iconSource: "qrc:/icons/operation-steps.svg"
+                        topColor: "#4C73DC"
+                        bottomColor: "#6543AF"
+                        accentColor: "#D7EDFF"
+                        onClicked: gameController.usageDemo.begin()
                     }
 
                     Item { width: 8; height: titleBar.height }
 
-                    Button {
+                    AttentionButton {
+                        id: benefitsButton
+                        objectName: "benefitsButton"
+                        width: 88
+                        height: titleBar.height
+                        text: qsTr("福利")
+                        iconSource: "qrc:/icons/red-envelope.svg"
+                        topColor: "#F4764C"
+                        bottomColor: "#D63B5A"
+                        accentColor: "#FFE5A3"
+                        effectDelay: 500
+                        onClicked: benefitsPopup.open()
+                    }
+
+                    Item { width: 8; height: titleBar.height }
+
+                    AttentionButton {
                         id: settingsButton
                         objectName: "settingsButton"
-                        width: root.windowButtonWidth
+                        width: 88
                         height: titleBar.height
-                        Accessible.name: qsTr("设置")
-                        hoverEnabled: true
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("设置")
+                        text: qsTr("设置")
+                        iconSource: "qrc:/icons/settings.svg"
+                        topColor: "#1D91AC"
+                        bottomColor: "#126F95"
+                        accentColor: "#BDEFF8"
+                        effectDelay: 1000
                         onClicked: settingsPopup.open()
-
-                        contentItem: Item {
-                            Image {
-                                anchors.centerIn: parent
-                                width: Math.max(16, Math.min(24, titleBar.height * 0.55))
-                                height: width
-                                source: "qrc:/icons/settings.svg"
-                                sourceSize.width: width
-                                sourceSize.height: height
-                            }
-                        }
-
-                        background: Rectangle {
-                            color: settingsButton.hovered ? "#33000000" : "transparent"
-                        }
                     }
 
                     Item {
@@ -943,6 +939,36 @@ ApplicationWindow {
     BenefitsPopup {
         id: benefitsPopup
         parent: Overlay.overlay
+    }
+
+    UsageGuidePopup {
+        parent: Overlay.overlay
+        controller: gameController.usageDemo
+    }
+
+    UsageGuideOverlay {
+        parent: Overlay.overlay
+        controller: gameController.usageGuide
+        sceneItem: mainBackground
+        targetItem: gameController.usageGuide.stepIndex === 0
+            ? versionBox : gameStartPage.guideTarget(gameController.usageGuide.stepIndex)
+    }
+
+    Connections {
+        target: gameController.usageGuide
+        function onActiveChanged() {
+            if (gameController.usageGuide.active) {
+                root.guidePreviousPage = root.currentPage
+                gameStartPage.beginGuide()
+                root.currentPage = 0
+                root.positionGuideTarget()
+            } else {
+                gameStartPage.endGuide()
+                root.currentPage = root.guidePreviousPage
+                root.ensureVisiblePage()
+            }
+        }
+        function onStepChanged() { root.positionGuideTarget() }
     }
 
     onClosing: {

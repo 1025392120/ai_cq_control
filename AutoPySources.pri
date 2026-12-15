@@ -2,6 +2,12 @@ INCLUDEPATH += $$PWD
 win32: LIBS += -lshell32 -lole32 -loleaut32 -luuid -luser32
 
 SOURCES += \
+    $$PWD/ProcessShutdown.cpp \
+    $$PWD/VersionRuntimeInspector.cpp \
+    $$PWD/VersionSwitchCoordinator.cpp \
+    $$PWD/GameControllerVersionSwitch.cpp \
+    $$PWD/UsageGuideController.cpp \
+    $$PWD/UsageGuideSession.cpp \
     $$PWD/VersionPackageCleaner.cpp \
     $$PWD/VersionDeletionManager.cpp \
     $$PWD/GameControllerVersionDeletion.cpp \
@@ -23,6 +29,11 @@ SOURCES += \
     $$PWD/gamecontroller.cpp
 
 HEADERS += \
+    $$PWD/ProcessShutdown.h \
+    $$PWD/VersionRuntimeInspector.h \
+    $$PWD/VersionSwitchCoordinator.h \
+    $$PWD/UsageGuideController.h \
+    $$PWD/UsageGuideSession.h \
     $$PWD/VersionPackageCleaner.h \
     $$PWD/VersionDeletionManager.h \
     $$PWD/LaunchToolsManager.h \

@@ -1,6 +1,10 @@
 <RCC>
     <qresource prefix="/">
         <file>AppButton.qml</file>
+        <file>AttentionButton.qml</file>
+        <file>ButtonParticles.qml</file>
+        <file>icons/particle-star.svg</file>
+        <file>icons/operation-steps.svg</file>
         <file>AppField.qml</file>
         <file>AppLabel.qml</file>
         <file>AppTextArea.qml</file>
@@ -15,6 +19,12 @@
         <file>StatusIndicator.qml</file>
         <file>ServerIdInstallPage.qml</file>
         <file>SettingsPopup.qml</file>
+        <file>UsageGuidePopup.qml</file>
+        <file>UsageGuideDemo.qml</file>
+        <file>UsageGuideOverlay.qml</file>
+        <file>UsageGuideBoard.qml</file>
+        <file>GuideFocusFrame.qml</file>
+        <file>GuideAttentionArrow.qml</file>
         <file>BenefitsPopup.qml</file>
         <file>icons/red-envelope.svg</file>
         <file>images/benefits-group.png</file>

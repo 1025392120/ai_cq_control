@@ -10,6 +10,8 @@
 #include "ServerManager.h"
 #include "VersionRegistry.h"
 #include "VersionDeletionManager.h"
+#include "UsageGuideController.h"
+#include "VersionSwitchCoordinator.h"
 
 #include <QFutureWatcher>
 #include <QObject>
@@ -40,6 +42,8 @@ class GameController : public QObject {
     Q_PROPERTY(QObject *versionDeletion READ versionDeletion CONSTANT)
     Q_PROPERTY(QObject *gameCenterConfiguration READ gameCenterConfiguration CONSTANT)
     Q_PROPERTY(QObject *launchTools READ launchTools CONSTANT)
+    Q_PROPERTY(QObject *usageGuide READ usageGuide CONSTANT)
+    Q_PROPERTY(QObject *usageDemo READ usageDemo CONSTANT)
     Q_PROPERTY(bool autoConfigureGameCenter READ autoConfigureGameCenter WRITE setAutoConfigureGameCenter NOTIFY autoConfigureGameCenterChanged)
     Q_PROPERTY(QVariantList navigationPages READ navigationPages CONSTANT)
     Q_PROPERTY(QStringList visibleNavigationPages READ visibleNavigationPages NOTIFY visibleNavigationPagesChanged)
@@ -109,6 +113,8 @@ public:
     bool canReextractVersion() const;
     QObject *gameCenterConfiguration() { return &m_gameCenterConfiguration; }
     QObject *launchTools() { return &m_launchTools; }
+    QObject *usageGuide() { return &m_usageGuide; }
+    QObject *usageDemo() { return &m_usageDemo; }
     bool autoConfigureGameCenter() const { return m_autoConfigureGameCenter; }
     void setAutoConfigureGameCenter(bool enabled);
     QVariantList navigationPages() const;
@@ -214,6 +220,10 @@ private:
     void beginPathReplacement(const VersionInfo &selected);
     void setBusy(bool busy, bool fileOperation = false);
     void runServer(bool start);
+    QVector<VersionInfo> versionSnapshot() const;
+    void beginServerVersionSwitch(const VersionInfo &target);
+    void beginClientVersionSwitch(const VersionInfo &target);
+    void launchSelectedClient(const VersionInfo &target);
     void runConfiguredServer(bool start);
     void beginConfiguredStartup(const QString &exe, const QString &name);
     void startGameCenterEngine(const QString &exe, const QString &name, qint64 controllerPid = 0);
@@ -229,6 +239,8 @@ private:
 
     QString m_appDir;
     LaunchToolsManager m_launchTools;
+    UsageGuideController m_usageGuide;
+    UsageGuideSession m_usageDemo;
     VersionRegistry m_registry;
     VersionDeletionManager m_versionDeletion;
     ProcessLauncher m_process;
@@ -236,6 +248,7 @@ private:
     GameCenterConfigurator m_gameCenterConfiguration;
     RemoteLauncherManager m_remoteLauncher;
     ClientLauncher m_clientLauncher;
+    VersionSwitchCoordinator m_versionSwitch;
     PatchManager m_patch;
     QFutureWatcher<OperationResult> m_patchWatcher;
     QFutureWatcher<PathReplacementResult> m_pathWatcher;

@@ -5,6 +5,7 @@
 #include "PathReplacement.h"
 #include "VersionRegistry.h"
 #include "VersionClientLauncher.h"
+#include "VersionRuntimeInspector.h"
 #include "gamecontroller.h"
 
 #include <QDir>
@@ -1050,6 +1051,16 @@ void navigationSettings(GameController &controller, QQuickWindow *window, const 
 
     QMetaObject::invokeMethod(popup, "open");
     QTest::qWait(180);
+    // 设置项增加后先滚动到目标控件，再验证真实点击，避免点击视口外的位置。
+    const auto revealCheck = [&](QQuickItem *control) {
+        auto *scroll = findItem(window->contentItem(), QStringLiteral("settingsScroll"));
+        auto *flickable = scroll ? qobject_cast<QQuickItem *>(scroll->property("contentItem").value<QObject *>()) : nullptr;
+        if (!control || !flickable) return;
+        const qreal current = flickable->property("contentY").toReal();
+        const qreal maximum = qMax<qreal>(0, flickable->property("contentHeight").toReal() - flickable->height());
+        flickable->setProperty("contentY", qBound<qreal>(0, current + control->mapToItem(flickable, QPointF()).y() - 20, maximum));
+        QTest::qWait(30);
+    };
     bool checkboxesMatch = true;
     for (int i = 0; i < ids.size(); ++i) {
         auto *control = findItem(window->contentItem(), QStringLiteral("navigationCheck_") + ids.at(i));
@@ -1059,6 +1070,7 @@ void navigationSettings(GameController &controller, QQuickWindow *window, const 
     check(checkboxesMatch, QStringLiteral("all five navigation checkboxes reflect defaults"));
     auto *patchCheck = findItem(window->contentItem(), QStringLiteral("navigationCheck_patch"));
     if (patchCheck) {
+        revealCheck(patchCheck);
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
             patchCheck->mapToScene(QPointF(patchCheck->width() / 2, patchCheck->height() / 2)).toPoint());
         QTest::qWait(50);
@@ -1078,6 +1090,7 @@ void navigationSettings(GameController &controller, QQuickWindow *window, const 
             continue;
         }
         const bool previous = controller.visibleNavigationPages().contains(id);
+        revealCheck(control);
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
             control->mapToScene(QPointF(control->width() / 2, control->height() / 2)).toPoint());
         QTest::qWait(30);
@@ -1093,6 +1106,8 @@ void navigationSettings(GameController &controller, QQuickWindow *window, const 
               scroll->property("contentHeight").toReal() > scroll->property("availableHeight").toReal(),
           QStringLiteral("settings fits the minimum window and scrolls to all navigation choices"));
     window->resize(normalSize);
+    auto *settingsContent = scroll ? scroll->property("contentItem").value<QObject *>() : nullptr;
+    if (settingsContent) settingsContent->setProperty("contentY", 0);
     QMetaObject::invokeMethod(popup, "close");
     QTest::qWait(100);
 
@@ -1176,6 +1191,8 @@ void navigationSettings(GameController &controller, QQuickWindow *window, const 
 
 void ui(GameController &controller, bool launchButtonsOnly, const QString &settingsPath)
 {
+    // 通用页面验收不进入首次使用引导，引导由独立分支验证。
+    controller.usageGuide()->setProperty("enabled", false);
     QQmlApplicationEngine engine;
     QStringList warnings;
     QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&](const QList<QQmlError> &errors) {
@@ -1394,10 +1411,318 @@ int main(int argc, char **argv)
     const QString mode = args.value(1);
     const int cleanupResult = VersionPackageCleaner::runHelper(args);
     if (cleanupResult >= 0) return cleanupResult;
+    if (mode == QStringLiteral("--version-switch-fixture")) {
+        QTemporaryDir temporary(QDir::temp().filePath(QStringLiteral("AutoPy 版本切换 [测试]-XXXXXX")));
+        VersionRegistry registry(temporary.path());
+        QJsonArray versions;
+        const QByteArray fixture = get(args.value(2));
+        const QByteArray runnerBinary = get(app.applicationFilePath());
+        for (const QString &id : {QStringLiteral("alpha"), QStringLiteral("beta")}) {
+            const QString packageName = id + QStringLiteral("Offline");
+            const QDir package(QDir(registry.collectionDir()).filePath(packageName));
+            const QDir server(package.filePath(QStringLiteral("MirServer")));
+            put(server.filePath(QStringLiteral("GameCenter.exe")), fixture);
+            put(server.filePath(QStringLiteral("Mir200/M2Server.exe")), fixture);
+            put(server.filePath(QStringLiteral("fixture-mode.txt")), "success");
+            put(package.filePath(QStringLiteral("补丁/AutoPyProcessFixture.exe")), runnerBinary);
+            put(package.filePath(QStringLiteral("补丁/bluem2_client.dat")), "fixture module");
+            put(package.filePath(QStringLiteral("PSERVER/AutoPyProcessFixture.exe")), runnerBinary);
+            for (const QString &file : PathReplacement::targetFiles())
+                put(server.filePath(file), QTextCodec::codecForName("GB18030")->fromUnicode(
+                    QStringLiteral("[GameConf]\r\nGameDirectory=%1\\\r\nPath=%1\\Data\\\r\n").arg(QDir::toNativeSeparators(server.absolutePath()))));
+            versions.append(QJsonObject{{"id", id}, {"name", id}, {"enabled", true}, {"packageDir", packageName},
+                {"serverDir", "MirServer"}, {"serverExe", "GameCenter.exe"}, {"patchDir", QStringLiteral("补丁")},
+                {"remoteLauncher", "PSERVER/AutoPyProcessFixture.exe"}, {"clientExe", "AutoPyProcessFixture.exe"}});
+        }
+        put(registry.configPath(), QJsonDocument(QJsonObject{{"schemaVersion", 1}, {"versions", versions}}).toJson());
+        put(QDir(registry.clientDir()).filePath(QStringLiteral("Data/Public.wzl")), "shared data");
+        put(QDir(registry.clientDir()).filePath(QStringLiteral("Map/0.map")), "shared map");
+        const QString runner = QDir(temporary.path()).filePath(QStringLiteral("AutoPyIntegration.exe"));
+        put(runner, runnerBinary);
+        QProcess child;
+        child.start(runner, {QStringLiteral("--version-switch-child")});
+        const bool finished = child.waitForFinished(360000);
+        const QString output = QString::fromUtf8(child.readAllStandardError());
+        qInfo().noquote() << output;
+        check(finished && child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0,
+              QStringLiteral("cross-version startup and shutdown failure isolation in dedicated fixtures"), output);
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--version-switch-child")) {
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                          QDir(app.applicationDirPath()).filePath(QStringLiteral("test-settings")));
+        GameController controller;
+        VersionRegistry registry(app.applicationDirPath());
+        QString error;
+        if (!check(registry.reload(&error), QStringLiteral("load two switch fixtures"), error)) return 1;
+        const VersionInfo first = *registry.find(QStringLiteral("alpha"));
+        const VersionInfo second = *registry.find(QStringLiteral("beta"));
+        ProcessLauncher process;
+        RemoteLauncherManager remote(process);
+        const auto run = [&](const std::function<void(std::function<void(const OperationResult &)>)> &action) {
+            bool completed = false;
+            OperationResult result;
+            action([&](const OperationResult &value) { result = value; completed = true; });
+            QElapsedTimer elapsed;
+            elapsed.start();
+            while (!completed && elapsed.elapsed() < 45000) QTest::qWait(20);
+            return result;
+        };
+        const auto cleanup = qScopeGuard([&] {
+            // 仅清理这个临时目录中的测试进程，真实服务端与客户端不参与清理。
+            for (const auto &version : {first, second}) {
+                for (const QString &directory : {version.serverDir, VersionClientLauncher::directory(version), QFileInfo(version.remoteLauncher).absolutePath()})
+                    run([&](const auto &done) { remote.stop(directory, true, done); });
+            }
+        });
+        const auto select = [&](const QString &id) {
+            for (int i = 1; i < controller.versions().size(); ++i) {
+                if (controller.versions().at(i).toMap().value(QStringLiteral("id")).toString() == id) {
+                    controller.selectVersion(i);
+                    waitVersionSelection(controller);
+                    return;
+                }
+            }
+            check(false, QStringLiteral("find switch target ") + id);
+        };
+        const auto serverAlive = [&](const VersionInfo &version) {
+            QString issue;
+            const bool alive = VersionRuntimeInspector::serverRunning(version, &issue);
+            check(issue.isEmpty(), QStringLiteral("inspect fixture server path"), issue);
+            return alive;
+        };
+        const QString unrelatedPath = QDir(app.applicationDirPath()).filePath(QStringLiteral("unrelated/AutoPyProcessFixture.exe"));
+        put(unrelatedPath, get(app.applicationFilePath()));
+        QProcess unrelated;
+        unrelated.start(unrelatedPath, QStringList{});
+        check(unrelated.waitForStarted(), QStringLiteral("start an unrelated same-name client"));
+        const auto cleanupUnrelated = qScopeGuard([&] { unrelated.kill(); unrelated.waitForFinished(5000); });
+        select(first.id);
+        waitAction(controller, QStringLiteral("startGameCenter"));
+        waitAction(controller, QStringLiteral("startClient"));
+        check(serverAlive(first) && VersionRuntimeInspector::clientState(first).running(),
+              QStringLiteral("normal startup works without another running version"));
+        select(second.id);
+        check(serverAlive(first) && VersionRuntimeInspector::clientState(first).running(),
+              QStringLiteral("selecting another version alone leaves existing processes running"));
+        waitAction(controller, QStringLiteral("startGameCenter"));
+        check(!serverAlive(first) && serverAlive(second) && VersionRuntimeInspector::clientState(first).running(),
+              QStringLiteral("starting beta stops alpha server first and preserves its client"));
+        waitAction(controller, QStringLiteral("startClient"));
+        check(!VersionRuntimeInspector::clientState(first).running() && VersionRuntimeInspector::clientState(second).client
+              && VersionRuntimeInspector::clientState(second).remote && serverAlive(second),
+              QStringLiteral("starting beta client closes alpha client and remote before launching beta"));
+        select(first.id);
+        waitAction(controller, QStringLiteral("startGameCenter"));
+        waitAction(controller, QStringLiteral("startClient"));
+        check(!serverAlive(second) && serverAlive(first) && !VersionRuntimeInspector::clientState(second).running()
+              && VersionRuntimeInspector::clientState(first).client && unrelated.state() == QProcess::Running,
+              QStringLiteral("reverse switch works and never closes an unrelated process"));
+        waitAction(controller, QStringLiteral("stopClient"));
+        waitAction(controller, QStringLiteral("stopGameCenter"));
+        controller.stopClient();
+        controller.stopGameCenter();
+        check(!controller.busy() && controller.clientStopStatus() == 0 && controller.stopStatus() == 0,
+              QStringLiteral("closing an already stopped version retains the existing inline no-target behavior"));
+        // 重新打开应用仍需依据实际路径识别旧版本，而不能依赖上次启动的内存状态。
+        put(QDir(first.serverDir).filePath(QStringLiteral("fixture-mode.txt")), "close-blocked");
+        waitAction(controller, QStringLiteral("startGameCenter"));
+        GameController reopened;
+        for (int i = 1; i < reopened.versions().size(); ++i) {
+            if (reopened.versions().at(i).toMap().value(QStringLiteral("id")).toString() == second.id) {
+                reopened.selectVersion(i); waitVersionSelection(reopened); break;
+            }
+        }
+        const QByteArray trace = get(QDir(second.serverDir).filePath(QStringLiteral("trace.txt")));
+        waitAction(reopened, QStringLiteral("startGameCenter"), false);
+        check(!reopened.busy() && reopened.startStatus() == 3 && !serverAlive(second)
+              && get(QDir(second.serverDir).filePath(QStringLiteral("trace.txt"))) == trace
+              && reopened.startStatusMessage().contains(QStringLiteral("关闭失败")) && serverAlive(first),
+              QStringLiteral("a newly opened controller detects the old version and aborts when its shutdown fails"), reopened.startStatusMessage());
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--usage-guide-readback")) {
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, args.value(2));
+        UsageGuideController guide;
+        const bool expected = args.value(3) == QStringLiteral("true");
+        guide.beginOnLaunch();
+        check(guide.enabled() == expected && guide.active() == expected,
+              QStringLiteral("guide preference and launch behavior survive a separate process restart"));
+        return failures ? 1 : 0;
+    }
+    if (mode == QStringLiteral("--usage-guide")) {
+        QTemporaryDir preferences;
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferences.path());
+        const auto verifyRestart = [&](bool enabled) {
+            QProcess child;
+            child.start(app.applicationFilePath(), {QStringLiteral("--usage-guide-readback"), preferences.path(),
+                        enabled ? QStringLiteral("true") : QStringLiteral("false")});
+            check(child.waitForFinished(15000) && child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0,
+                  QStringLiteral("saved guide setting takes effect after restart"), QString::fromUtf8(child.readAllStandardError()));
+        };
+        GameController controller;
+        auto *guide = qobject_cast<UsageGuideController *>(controller.usageGuide());
+        auto *manual = qobject_cast<UsageGuideSession *>(controller.usageDemo());
+        check(guide && manual && guide->enabled() && !guide->active(), QStringLiteral("first-run guide defaults to enabled with an independent manual session"));
+        controller.setNavigationPageVisible(QStringLiteral("game"), false);
+        const QStringList navigation = controller.visibleNavigationPages();
+        QSignalSpy busyChanges(&controller, &GameController::busyChanged);
+        QSignalSpy selectionChanges(&controller, &GameController::selectionChanged);
+        QSignalSpy operations(&controller, &GameController::operationFinished);
+        const QString selected = controller.selectedVersion();
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&](const QList<QQmlError> &errors) {
+            for (const auto &item : errors) warnings.append(item.toString());
+        });
+        engine.rootContext()->setContextProperty(QStringLiteral("gameController"), &controller);
+        engine.load(QUrl(QStringLiteral("qrc:/main.qml")));
+        if (!check(!engine.rootObjects().isEmpty(), QStringLiteral("load contextual guide UI"), warnings.join('\n'))) return 1;
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        window->resize(1408, 792);
+        QTest::qWait(400);
+        auto *overlay = window->findChild<QObject *>(QStringLiteral("usageGuideOverlay"));
+        auto *popup = window->findChild<QObject *>(QStringLiteral("usageGuidePopup"));
+        auto *board = findItem(window->contentItem(), QStringLiteral("usageGuideBoard"));
+        auto *next = findItem(board, QStringLiteral("guideBoardNext"));
+        auto *previous = findItem(board, QStringLiteral("guideBoardPrevious"));
+        auto *replay = findItem(board, QStringLiteral("guideBoardReplay"));
+        auto *demo = findItem(board, QStringLiteral("usageGuideDemo"));
+        if (!check(overlay && popup && board && next && previous && replay && demo && guide->active()
+                   && overlay->property("visible").toBool() && !popup->property("visible").toBool(),
+                   QStringLiteral("first launch opens the contextual overlay instead of the demonstration popup"))) return 1;
+        check(window->property("currentPage").toInt() == 0 && controller.visibleNavigationPages() == navigation,
+              QStringLiteral("guide reveals game controls without changing hidden navigation preferences"));
+        auto *overlayContent = overlay->property("contentItem").value<QQuickItem *>();
+        auto *frame = findItem(overlayContent, QStringLiteral("guideFocusFrame"));
+        auto *arrow = findItem(overlayContent, QStringLiteral("guideAttentionArrow"));
+        const qreal initialPulse = frame ? frame->property("pulse").toReal() : 0;
+        const qreal initialMovement = arrow ? arrow->property("movement").toReal() : 0;
+        QTest::qWait(100);
+        check(frame && arrow && frame->property("pulse").toReal() != initialPulse && arrow->property("movement").toReal() != initialMovement,
+              QStringLiteral("focus frame expands and the arrow animates toward the board"));
+        const QStringList targetNames{QStringLiteral("versionBox"), QStringLiteral("startServer"), QStringLiteral("stopServer"),
+                                      QStringLiteral("startClient"), QStringLiteral("stopClient")};
+        QImage masked;
+        for (int index = 0; index < targetNames.size(); ++index) {
+            auto *target = findItem(window->contentItem(), targetNames.at(index));
+            for (const QSize size : {QSize(1408, 792), QSize(650, 400), QSize(900, 580)}) {
+                window->resize(size);
+                QTest::qWait(300);
+                const QRectF hole = overlay->property("focusRect").toRectF();
+                const QPointF topLeft = target->mapToScene(QPointF());
+                const QRectF panel(board->mapToScene(QPointF()), QSizeF(board->width(), board->height()));
+                check(hole.contains(QRectF(topLeft, QSizeF(target->width(), target->height())))
+                      && hole.top() >= 0 && hole.bottom() <= window->height() && !hole.intersects(panel)
+                      && panel.left() >= 0 && panel.right() <= window->width() && panel.bottom() <= window->height(),
+                      QStringLiteral("step %1 tracks its real control and keeps the board beside it at %2x%3")
+                          .arg(index + 1).arg(size.width()).arg(size.height()),
+                      QStringLiteral("hole=%1,%2 %3x%4 panel=%5,%6 %7x%8")
+                          .arg(hole.x()).arg(hole.y()).arg(hole.width()).arg(hole.height())
+                          .arg(panel.x()).arg(panel.y()).arg(panel.width()).arg(panel.height()));
+            }
+            window->resize(1408, 792);
+            QTest::qWait(300);
+            if (index == 0) masked = window->grabWindow();
+            QSignalSpy clicks(target, index == 0 ? SIGNAL(activated(int)) : SIGNAL(clicked()));
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint());
+            QTest::qWait(80);
+            check(clicks.isEmpty(), QStringLiteral("input shield blocks real clicks on %1").arg(targetNames.at(index)));
+            QMetaObject::invokeMethod(replay, "clicked");
+            if (index == 0) {
+                QTest::qWait(1400);
+                check(demo->property("listExpanded").toBool(), QStringLiteral("board demonstrates expanding the version dropdown"));
+                QTest::qWait(2000);
+            } else QTest::qWait(3400);
+            check(demo->property("finished").toBool(), QStringLiteral("board step %1 completes its simulated operation").arg(index + 1));
+            if (index == 1) {
+                QMetaObject::invokeMethod(previous, "clicked");
+                check(guide->stepIndex() == 0, QStringLiteral("previous step updates the guide session"));
+                QMetaObject::invokeMethod(next, "clicked");
+            }
+            QMetaObject::invokeMethod(next, "clicked");
+        }
+        QTest::qWait(250);
+        check(!guide->active() && !guide->enabled() && !overlay->property("visible").toBool()
+              && window->property("currentPage").toInt() == 1 && controller.visibleNavigationPages() == navigation,
+              QStringLiteral("completion persists disabled state and restores the original page and navigation"));
+        verifyRestart(false);
+        window->setProperty("currentPage", 0);
+        QTest::qWait(300);
+        const QImage clear = window->grabWindow();
+        auto difference = [](const QImage &first, const QImage &second, const QRect &region) {
+            if (first.isNull() || second.isNull() || first.size() != second.size()) return -1.0;
+            double sum = 0;
+            int count = 0;
+            const QRect area = region.intersected(first.rect());
+            for (int y = area.top(); y <= area.bottom(); ++y) {
+                for (int x = area.left(); x <= area.right(); ++x) {
+                    const QColor a = first.pixelColor(x, y), b = second.pixelColor(x, y);
+                    sum += qAbs(a.red() - b.red()) + qAbs(a.green() - b.green()) + qAbs(a.blue() - b.blue());
+                    count += 3;
+                }
+            }
+            return count ? sum / count : -1.0;
+        };
+        const qreal scale = clear.devicePixelRatio();
+        auto *version = findItem(window->contentItem(), QStringLiteral("versionBox"));
+        const QPointF position = version->mapToScene(QPointF(4, 4));
+        const QRect selectedArea(int(position.x() * scale), int(position.y() * scale),
+                                 int((version->width() - 8) * scale), int((version->height() - 8) * scale));
+        auto *realServer = findItem(window->contentItem(), QStringLiteral("startServer"));
+        const QPointF serverPosition = realServer->mapToScene(QPointF(10, 4));
+        const QRect maskedArea(int(serverPosition.x() * scale), int(serverPosition.y() * scale), 80 * scale, 22 * scale);
+        check(difference(masked, clear, selectedArea) >= 0 && difference(masked, clear, selectedArea) < 5
+              && difference(masked, clear, maskedArea) > 8,
+              QStringLiteral("rendered glass mask preserves the selected control and obscures other content"),
+              QStringLiteral("clear difference=%1, masked difference=%2").arg(difference(masked, clear, selectedArea)).arg(difference(masked, clear, maskedArea)));
+        QTest::mouseMove(window, QPoint(window->width() - 4, window->height() - 4));
+        guide->setEnabled(true);
+        auto *stepsButton = findItem(window->contentItem(), QStringLiteral("operationStepsButton"));
+        auto *benefits = findItem(window->contentItem(), QStringLiteral("benefitsButton"));
+        check(stepsButton && benefits && stepsButton->mapToScene(QPointF(stepsButton->width(), 0)).x()
+              < benefits->mapToScene(QPointF()).x(), QStringLiteral("operation steps button sits beside benefits"));
+        QMetaObject::invokeMethod(stepsButton, "clicked");
+        QTest::qWait(200);
+        check(manual->active() && popup->property("visible").toBool() && !guide->active() && guide->enabled(),
+              QStringLiteral("manual demonstration opens independently without changing the startup switch"));
+        auto *popupContent = popup->property("contentItem").value<QQuickItem *>();
+        auto *manualNext = findItem(popupContent, QStringLiteral("usageGuideNext"));
+        auto *manualDemo = findItem(popupContent, QStringLiteral("usageGuideDemo"));
+        for (int step = 0; step < 5; ++step) {
+            QTest::qWait(150);
+            if (step > 0) {
+                auto *action = findItem(manualDemo, QStringLiteral("guideDemoAction"));
+                auto *real = findItem(window->contentItem(), targetNames.at(step));
+                const QColor actionColor = action->property("background").value<QObject *>()->property("color").value<QColor>();
+                const QColor realColor = real->property("background").value<QObject *>()->property("color").value<QColor>();
+                check(action->width() == real->width() && action->height() == real->height() && actionColor == realColor,
+                      QStringLiteral("manual %1 matches the real button size and color").arg(targetNames.at(step)),
+                      QStringLiteral("demo=%1x%2 %3 real=%4x%5 %6").arg(action->width()).arg(action->height()).arg(actionColor.name())
+                          .arg(real->width()).arg(real->height()).arg(realColor.name()));
+                QMetaObject::invokeMethod(action, "clicked");
+            }
+            QMetaObject::invokeMethod(manualNext, "clicked");
+        }
+        QTest::qWait(200);
+        check(!manual->active() && !popup->property("visible").toBool() && guide->enabled(),
+              QStringLiteral("finishing the manual demonstration does not disable the next startup guide"));
+        verifyRestart(true);
+        guide->beginOnLaunch();
+        check(!guide->active(), QStringLiteral("re-enabling schedules the next launch without restarting this session"));
+        check(controller.selectedVersion() == selected && !controller.busy() && busyChanges.isEmpty()
+              && selectionChanges.isEmpty() && operations.isEmpty() && controller.startStatus() == 0
+              && controller.stopStatus() == 0 && controller.versionClientStatus() == 0 && controller.clientStopStatus() == 0,
+              QStringLiteral("contextual guide and manual demonstrations never invoke real business operations"));
+        check(warnings.isEmpty(), QStringLiteral("guide and demonstrations have no QML binding or layout warnings"), warnings.join('\n'));
+        return failures ? 1 : 0;
+    }
     if (mode == QStringLiteral("--benefits-ui")) {
         QTemporaryDir preferences;
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferences.path());
         GameController controller;
+        controller.usageGuide()->setProperty("enabled", false);
         QQmlApplicationEngine engine;
         QStringList warnings;
         QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&](const QList<QQmlError> &errors) {
@@ -3337,6 +3662,22 @@ int main(int argc, char **argv)
         waitAction(controller, QStringLiteral("startClient"), false);
         check(controller.pServerStatus() == 2 && controller.pServerStatusMessage().contains(QStringLiteral("已经启动")),
               QStringLiteral("repeat client launch reuses remote"));
+        // 模拟客户端自行退出，确认不会锁住控制器，且仍可再次启动和正常关闭。
+        const QDir generatedClient(controller.versionClientDir());
+        put(generatedClient.filePath(QStringLiteral("desktop-stop.flag")), "external close");
+        QString externalCloseError;
+        QElapsedTimer externalCloseTimer;
+        externalCloseTimer.start();
+        while (externalCloseTimer.elapsed() < 5000 &&
+               !ProcessLauncher::runningClient(generatedClient.absolutePath(), {}, &externalCloseError).isEmpty())
+            QTest::qWait(50);
+        check(externalCloseError.isEmpty() && !controller.busy() &&
+                  ProcessLauncher::runningClient(generatedClient.absolutePath(), {}, &externalCloseError).isEmpty(),
+              QStringLiteral("external client exit leaves controller responsive"), externalCloseError);
+        QFile::remove(generatedClient.filePath(QStringLiteral("desktop-stop.flag")));
+        waitAction(controller, QStringLiteral("startClient"));
+        check(controller.versionClientStatus() == 2 && !controller.busy(),
+              QStringLiteral("client restarts after external exit"));
         waitAction(controller, QStringLiteral("stopClient"));
         check(controller.clientStopStatus() == 2 && controller.pServerStatus() == 2 && !controller.busy(),
               QStringLiteral("both shutdown outcomes are exposed to QML"));

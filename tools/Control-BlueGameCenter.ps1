@@ -312,13 +312,63 @@ public static class BlueWindowApi {
     $activation=@{ Codes=$null; Attempts=0; SubmittedAt=$null; ProcessId=0 }
     $gatewayActivations=@{}
     $gatewayExePath=Join-Path ([IO.Path]::GetDirectoryName($target)) 'RunGate\RunGate.exe'
-    $gatewayExpectedCount=0
+    $gatewayExpectedPortCount=0
     if ($Action -eq '1' -and -not $InspectOnly -and -not $OpenOnly -and -not $SkipServerVerification -and [IO.File]::Exists($gatewayExePath)) {
         $gateSection=[regex]::Match($configText,'(?ims)^\[RunGate\][^\r\n]*\r?\n(?<body>.*?)(?=^\[|\z)')
         if ($gateSection.Success -and $gateSection.Groups['body'].Value -notmatch '(?m)^GetStart[ \t]*=[ \t]*0[ \t]*\r?$') {
             $gateCount=[regex]::Match($gateSection.Groups['body'].Value,'(?m)^Count[ \t]*=[ \t]*(\d+)[ \t]*\r?$')
-            if ($gateCount.Success) { $gatewayExpectedCount=[int]$gateCount.Groups[1].Value }
+            if ($gateCount.Success) { $gatewayExpectedPortCount=[int]$gateCount.Groups[1].Value }
         }
+    }
+    # Count is the number of configured listening ports, not the process count.
+    # Read the gateway's effective configuration after GameCenter starts it.
+    function Get-GatewayPortStatus($gateways, [int]$expectedPortCount) {
+        $status=[ordered]@{ Ready=$false; ExpectedPorts=@(); ListeningPorts=@(); MissingPorts=@(); Reason=''; Signature='' }
+        if (@($gateways).Count -eq 0) {
+            $status.Reason='No matching RunGate process is running.'
+            return [pscustomobject]$status
+        }
+        $gatewayConfig=Join-Path ([IO.Path]::GetDirectoryName($gatewayExePath)) 'Config.ini'
+        try {
+            $text=[IO.File]::ReadAllText($gatewayConfig,[Text.Encoding]::GetEncoding(936))
+            $portBlocks=@(foreach ($block in [regex]::Split($text,'(?m)^[ \t]*\[[^\]\r\n]+\][^\r\n]*\r?$')) {
+                if ($block -match '(?im)^[ \t]*GatePort\d+[ \t]*=') { $block }
+            })
+            if ($portBlocks.Count -ne 1) { throw 'Expected exactly one section containing GatePortN settings.' }
+            $block=$portBlocks[0]
+            $counts=[regex]::Matches($block,'(?im)^[ \t]*Count[ \t]*=[ \t]*(\d+)[ \t]*(?:[;#][^\r\n]*)?\r?$')
+            if ($counts.Count -ne 1) { throw 'Missing or ambiguous RunGate Count.' }
+            $configuredCount=[int]$counts[0].Groups[1].Value
+            if ($configuredCount -lt 1 -or $configuredCount -gt 65535) { throw 'Invalid RunGate Count.' }
+            if ($expectedPortCount -gt 0 -and $configuredCount -ne $expectedPortCount) {
+                throw "Controller Count=$expectedPortCount differs from RunGate Count=$configuredCount."
+            }
+            $ports=@(for ($i=1; $i -le $configuredCount; $i++) {
+                $matchesForPort=[regex]::Matches($block,('(?im)^[ \t]*GatePort'+$i+'[ \t]*=[ \t]*(\d+)[ \t]*(?:[;#][^\r\n]*)?\r?$'))
+                if ($matchesForPort.Count -ne 1) { throw "Missing or ambiguous GatePort$i." }
+                $port=[int]$matchesForPort[0].Groups[1].Value
+                if ($port -lt 1 -or $port -gt 65535) { throw "Invalid GatePort$i." }
+                $port
+            })
+            if (@($ports | Sort-Object -Unique).Count -ne $configuredCount) { throw 'Duplicate configured RunGate listening ports.' }
+            $status.ExpectedPorts=@($ports | Sort-Object)
+        } catch {
+            $status.Reason='RunGate port configuration could not be verified: '+$_.Exception.Message
+            return [pscustomobject]$status
+        }
+        try {
+            $gatewayIds=@($gateways | ForEach-Object { $_.Id })
+            # Query actual TCP listeners and accept only owners with the exact RunGate EXE path.
+            $listeners=@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.OwningProcess -in $gatewayIds })
+            $status.ListeningPorts=@($listeners | ForEach-Object { [int]$_.LocalPort } | Sort-Object -Unique)
+            $status.MissingPorts=@($status.ExpectedPorts | Where-Object { $_ -notin $status.ListeningPorts })
+            $status.Signature=(@($listeners | Where-Object { $_.LocalPort -in $status.ExpectedPorts } | ForEach-Object { "$($_.OwningProcess):$($_.LocalPort)" } | Sort-Object -Unique) -join ',')
+            $status.Ready=($status.MissingPorts.Count -eq 0)
+            if (-not $status.Ready) { $status.Reason='Missing RunGate TCP listeners: '+($status.MissingPorts -join ',') }
+        } catch {
+            $status.Reason='RunGate TCP listener query failed: '+$_.Exception.Message
+        }
+        return [pscustomobject]$status
     }
     function Fail-Activation([string]$reason) {
         $result.stage='activation'; $result.verification='activation_failed'
@@ -484,7 +534,7 @@ public static class BlueWindowApi {
     $closePrompt = [IntPtr]::Zero
     $desired = if ($Action -eq '1') { 'running' } else { 'stopped' }
     $question = if ($Action -eq '1') { '\u662f\u5426\u786e\u8ba4\u542f\u52a8\u6e38\u620f\u670d\u52a1\u5668' } else { '\u662f\u5426\u786e\u8ba4\u505c\u6b62\u6e38\u620f\u670d\u52a1\u5668' }
-    $readyPid=0; $stableClock=$null; $gatewayStableClock=$null; $gatewayPids=''; $lastReason='Waiting for the controller UI.'
+    $readyPid=0; $stableClock=$null; $gatewayStableClock=$null; $gatewayPids=''; $gatewayPortSignature=''; $lastReason='Waiting for the controller UI.'
     $controlsSeen=$false
     [Console]::Error.WriteLine("Controller PID=$($controller.Id); requested state=$desired; EXE=$target")
     while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
@@ -565,14 +615,25 @@ public static class BlueWindowApi {
                     $result.serverPid=$servers[0].Id
                     $gateways=@(Find-ExactProcess $gatewayExePath)
                     $currentGatewayPids=(@($gateways | ForEach-Object { $_.Id } | Sort-Object) -join ',')
-                    if ($activationPending -or $currentGatewayPids -ne $gatewayPids) { $gatewayStableClock=$null }
-                    $gatewayPids=$currentGatewayPids
-                    if (-not $activationPending -and $gateways.Count -ge $gatewayExpectedCount -and $null -eq $gatewayStableClock) {
-                        $gatewayStableClock=[Diagnostics.Stopwatch]::StartNew()
+                    $gatewayRequired=($gatewayExpectedPortCount -gt 0 -or $result.gatewayActivationDetected)
+                    $gatewayReason=''
+                    $gatewaysReady=(-not $gatewayRequired)
+                    if ($gatewayRequired) {
+                        $portStatus=Get-GatewayPortStatus $gateways $gatewayExpectedPortCount
+                        if ($activationPending -or -not $portStatus.Ready -or $currentGatewayPids -ne $gatewayPids -or $portStatus.Signature -ne $gatewayPortSignature) {
+                            $gatewayStableClock=$null
+                        }
+                        $gatewayPortSignature=$portStatus.Signature
+                        if (-not $activationPending -and $portStatus.Ready -and $null -eq $gatewayStableClock) {
+                            $gatewayStableClock=[Diagnostics.Stopwatch]::StartNew()
+                        }
+                        $gatewaysReady=(-not $activationPending -and $portStatus.Ready -and $null -ne $gatewayStableClock -and $gatewayStableClock.Elapsed.TotalSeconds -ge 2)
+                        $gatewayReason=if ($portStatus.Reason) { $portStatus.Reason } else { 'Waiting for RunGate listener stability.' }
+                        $gatewayReason+=' Expected ports=['+($portStatus.ExpectedPorts -join ',')+']; Listening ports=['+($portStatus.ListeningPorts -join ',')+']; Matching RunGate processes='+$gateways.Count+'.'
+                    } else {
+                        $gatewayStableClock=$null; $gatewayPortSignature=''
                     }
-                    $gatewaysReady=($gatewayExpectedCount -eq 0 -and -not $result.gatewayActivationDetected) -or
-                        ($gateways.Count -ge [math]::Max($gatewayExpectedCount,$gatewayActivations.Count) -and
-                         $null -ne $gatewayStableClock -and $gatewayStableClock.Elapsed.TotalSeconds -ge 2)
+                    $gatewayPids=$currentGatewayPids
                     if (-not $activationPending -and $readyPid -ne $servers[0].Id -and (Test-EngineReady $servers[0])) {
                         $readyPid=$servers[0].Id; $stableClock=[Diagnostics.Stopwatch]::StartNew()
                     }
@@ -580,12 +641,18 @@ public static class BlueWindowApi {
                         $result.serverVerified=$true; $result.verification='m2_initialized'
                         Finish-Result 0 'Game server started; engine initialization was observed and the process remained alive for two seconds.'
                     }
-                    $lastReason='Controller is running, but engine initialization/stability is not yet verified.'
+                    $reasons=@()
+                    if ($activationPending) { $reasons+='An activation dialog is still pending.' }
+                    if ($readyPid -ne $servers[0].Id) { $reasons+='M2 initialization marker not yet observed.' }
+                    elseif ($null -eq $stableClock -or $stableClock.Elapsed.TotalSeconds -lt 2) { $reasons+='Waiting for M2 process stability.' }
+                    if (-not $gatewaysReady) { $reasons+=$gatewayReason }
+                    $lastReason='Controller is running; '+($reasons -join ' ')
                 } else {
-                    $readyPid=0; $stableClock=$null
+                    $readyPid=0; $stableClock=$null; $gatewayStableClock=$null; $gatewayPortSignature=''
                     $lastReason='The matching engine process count does not match the requested server state.'
                 }
             }
+            if ($state -ne $desired) { $gatewayStableClock=$null; $gatewayPortSignature='' }
             if ($state -ne $desired -and -not $clicked) {
                 if ($Action -eq '1' -and -not $SkipServerVerification -and @(Find-ExactProcess $ServerExePath).Count -gt 0) {
                     throw 'Controller reports stopped but the matching engine is already running; refusing to start a duplicate engine.'
@@ -596,8 +663,8 @@ public static class BlueWindowApi {
         Start-Sleep -Milliseconds 250
     }
     $exitCode = 4
-    if ($result.gatewayActivationDetected) { Fail-GatewayActivation 'Startup did not complete after the gateway activation dialog was detected.' }
-    if ($result.activationDetected) { Fail-Activation 'Engine initialization did not complete after the activation dialog was detected.' }
+    if ($result.gatewayActivationDetected) { Fail-GatewayActivation ('Startup did not complete after the gateway activation dialog was detected. '+$lastReason) }
+    if ($result.activationDetected) { Fail-Activation ('Engine initialization did not complete after the activation dialog was detected. '+$lastReason) }
     throw ('Timeout: '+$lastReason+' Check controller dialogs, permissions and engine logs.')
 } catch {
     [Console]::Error.WriteLine('ERROR: '+$_.Exception.Message)

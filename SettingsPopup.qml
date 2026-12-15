@@ -49,10 +49,13 @@ Popup {
             objectName: "settingsScroll"
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.minimumHeight: 0
             clip: true
             contentWidth: availableWidth
+            contentHeight: settingsContent.implicitHeight
 
             ColumnLayout {
+                id: settingsContent
                 width: settingsScroll.availableWidth
                 spacing: 12
 
@@ -74,6 +77,36 @@ Popup {
                     text: qsTr("修改后自动保存。勾选时，先完成配置向导，再启动游戏服务器。")
                     color: "#718995"
                     wrapMode: Text.WordWrap
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: 1
+                    color: "#D5E4E9"
+                }
+
+                CheckBox {
+                    objectName: "usageGuideEnabledCheck"
+                    text: qsTr("启动时显示使用引导")
+                    checked: root.controller ? root.controller.usageGuide.enabled : false
+                    font.family: "Microsoft YaHei UI"
+                    font.pixelSize: 14
+                    onToggled: root.controller.usageGuide.enabled = checked
+                }
+
+                AppLabel {
+                    Layout.fillWidth: true
+                    text: qsTr("开启后下次启动显示；完成全部引导后自动关闭。")
+                    color: "#718995"
+                    wrapMode: Text.WordWrap
+                }
+
+                AppLabel {
+                    Layout.fillWidth: true
+                    text: root.controller ? root.controller.usageGuide.errorMessage : ""
+                    visible: text.length > 0
+                    color: "#BD4055"
+                    wrapMode: Text.WrapAnywhere
                 }
 
                 Rectangle {

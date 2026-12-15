@@ -3,6 +3,34 @@ import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
 
 Item {
+    id: root
+    property real guideSavedScrollY: 0
+
+    function guideTarget(step) {
+        if (step === 1) return startServerButton
+        if (step === 2) return stopServerRow.guideButton
+        if (step === 3) return startClientRow.guideButton
+        if (step === 4) return stopClientRow.guideButton
+        return null
+    }
+
+    function revealGuideTarget(step) {
+        var target = guideTarget(step)
+        var view = scroll.contentItem
+        if (!target || !view || !view.contentItem) return
+        var position = target.mapToItem(view.contentItem, 0, 0)
+        view.contentY = Math.max(0, Math.min(view.contentHeight - view.height,
+            position.y - view.height / 2 + target.height / 2))
+    }
+
+    function beginGuide() {
+        guideSavedScrollY = scroll.contentItem.contentY
+    }
+
+    function endGuide() {
+        scroll.contentItem.contentY = guideSavedScrollY
+    }
+
     component FilterButton: AppButton {
         id: filterButton
         property bool fileOpen: false
@@ -31,6 +59,7 @@ Item {
         id: launchRow
 
         property alias buttonName: launchButton.objectName
+        property alias guideButton: launchButton
         property alias buttonText: launchButton.text
         property alias status: indicator.status
         property alias statusMessage: indicator.statusMessage
@@ -158,6 +187,7 @@ Item {
                 spacing: 16
 
                 AppButton {
+                    id: startServerButton
                     objectName: "startServer"
                     primary: true
                     text: qsTr("启动服务端")
@@ -194,6 +224,7 @@ Item {
             }
 
             LaunchRow {
+                id: stopServerRow
                 buttonName: "stopServer"
                 buttonText: qsTr("关闭服务端")
                 status: gameController.stopStatus
@@ -202,6 +233,7 @@ Item {
             }
 
             LaunchRow {
+                id: startClientRow
                 buttonName: "startClient"
                 buttonText: qsTr("启动客户端")
                 status: gameController.versionClientStatus
@@ -210,6 +242,7 @@ Item {
             }
 
             LaunchRow {
+                id: stopClientRow
                 buttonName: "stopClient"
                 buttonText: qsTr("关闭客户端")
                 status: gameController.clientStopStatus
